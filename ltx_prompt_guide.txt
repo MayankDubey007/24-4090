@@ -1,0 +1,2024 @@
+1)
+Key Takeaways
+LTX-2.3 is the first DiT-based model to generate synchronized audio and video in a single pass, using a dual-stream architecture where both modalities share 48 transformer blocks with bidirectional cross-modal attention — eliminating the drift of sequential bolt-on audio pipelines.
+The A2VidPipelineTwoStage accepts an audio file as conditioning input and generates matching video, returning your original audio waveform unmodified alongside the generated visuals — the model drives visual motion from the audio signal, not the reverse.
+Set modality_scale above 1.0 (start at 3.0) for tighter audio-visual sync, include explicit sound cues in text prompts to direct audio generation, and ensure input audio is clean since distortion propagates through the mel-spectrogram encoding into the output.
+Most AI video generators treat audio as an afterthought. Generate the video first, then bolt on audio with a separate model, a separate pipeline, and a separate set of problems. The sync is approximate. The sonic character rarely matches the visual tone. You end up spending as much time fixing audio drift as you did generating the original video.
+
+LTX-2.3 takes a different approach. Audio and video are generated simultaneously in a single diffusion pass. The model doesn't generate audio to match video or video to match audio — it generates both together, from the same shared representation. This guide explains how that architecture works, what it means in practice, and how to get the best results from synchronized audio-video generation.
+
+Architecture Overview: How LTX-2.3 Generates Audio and Video Together
+The Shared Transformer Architecture
+LTX-2.3 is a diffusion transformer (DiT) model with two streams that share 48 transformer blocks. The video stream has 14 billion parameters. The audio stream has 5 billion. Both streams process their respective modalities in parallel, and the cross-stream attention within those shared blocks allows audio and video to condition each other during generation.
+
+What this means in practice: the model doesn't decide what the audio should sound like after it knows what the video looks like. Both are denoised together from the same noise state, with each stream influencing the other through every denoising step.
+
+Input Processing
+The video input goes through a Video VAE that applies spatial compression (8x8) and temporal compression (8 frames per latent) before it enters the transformer. The audio input goes through an Audio VAE. The Audio VAE encodes audio as mel spectrograms, compresses them, and passes the compressed representation to the audio stream. A HiFi-GAN vocoder handles the final conversion from audio latents back to waveform.
+
+Both VAEs produce latent representations that occupy the same transformer architecture. The positional encoding is 3D for the video stream (spatial x, spatial y, temporal) and 2D for the audio stream (frequency and temporal). The shared temporal dimension is what allows the model to learn tight synchronization between visual and acoustic events.
+
+Audio VAE and HiFi-GAN Details
+The Audio VAE processes audio at 16 kHz input, compressed through a multi-scale encoder. The encoder produces a compact representation of the audio's temporal and spectral structure. During generation, the decoder reconstructs the mel spectrogram from the audio latents, and HiFi-GAN converts the spectrogram back to a full-bandwidth waveform at 24 kHz. This is a standard vocoder architecture applied to the specific demands of synchronized video generation.
+
+What "Synchronized" Actually Means
+Synchronization in audio-video generation is not just about timing. A video of footsteps that generates footstep sounds, timed correctly, is synchronized at the event level. But events in the real world have acoustic characters that depend on material properties, spatial context, and the motion dynamics of the generating action. A soft footstep on carpet sounds different from a sharp one on tile. A door closing in a small room sounds different from the same door in a large space.
+
+Because LTX-2.3's audio and video streams share transformer blocks with bidirectional cross-stream attention, the audio generation has access to the visual context during generation — not just the event timing. The model can learn associations between visual properties and acoustic properties during training, and apply them at generation time.
+
+Whether the model captures these finer acoustic-visual relationships depends on training data and model scale. The architecture makes it possible. The prompt makes it controllable.
+
+Audio-to-Video vs Text-to-Audio-Video: The Two Generation Modes
+Text-to-Audio-Video (TI2VidTwoStagesPipeline or A2VidPipelineTwoStage)
+The primary generation mode is text-to-audio-video: you provide a text prompt describing the scene, and the model generates both the video and the synchronized audio from scratch. This mode uses the full TI2VidTwoStagesPipeline with audio generation enabled, or the A2VidPipelineTwoStage for audio-driven generation.
+
+Prompts for audio-video generation should describe both visual and sonic content explicitly:
+
+• Visual content: scene, subject, motion, lighting, camera behavior
+
+• Audio content: sound source, acoustic character, spatial quality, relative mix
+
+Examples of audio-specific prompt language that improves audio quality:
+
+• "echoing footsteps on stone" (material + acoustic environment)
+
+• "crackling fire with distant wind" (primary sound + ambient layer)
+
+• "dry mechanical click of a camera shutter" (timbre + material quality)
+
+Audio-to-Video (A2VidPipelineTwoStage)
+The second mode is audio-to-video generation: you provide a reference audio clip, and the model generates video synchronized to it. This is useful for music visualization, generating video to accompany a voiceover, or creating visual content that matches a specific sound sequence.
+
+The reference audio is encoded by the Audio VAE and used as conditioning for both the video and audio streams. The generated video reflects the temporal structure of the input audio, though the exact correspondence depends on audio content and prompt guidance.
+
+Practical Settings for Audio-Video Generation
+Frame Rate and Audio Duration Alignment
+LTX-2.3 video frame counts must satisfy (F-1) % 8 == 0. Valid frame counts: 9, 17, 25, 33, 41, 49, 57, 65, 73, 81, 89, 97. At 25 fps, 97 frames equals approximately 3.88 seconds of video.
+
+Audio duration should match video duration. If you are doing audio-to-video generation with a reference audio clip, trim the audio to match your target frame count before running the pipeline. Mismatched durations cause the model to either truncate audio or generate video beyond the audio's scope, both of which degrade synchronization quality.
+
+Audio Prompt Engineering
+The model uses the text prompt to condition both streams. For better audio quality, treat audio description as a first-class element of the prompt, not an afterthought appended at the end:
+
+• Put audio description in the same sentence as the visual event it accompanies
+
+• Describe sound source and acoustic context together: "waves crashing on a rocky shore with hollow resonance"
+
+• For ambient audio, specify both the primary sound and the spatial character: "forest at night with distant crickets and a slight reverb from the tree cover"
+
+Using the Distilled Model for Audio Generation
+The distilled model checkpoint (ltx-2.3-22b-distilled.safetensors) works for audio-video generation through the A2VidPipelineTwoStage. The distilled model's two-stage generation (8 predefined sigmas in stage 1, 4 in stage 2) applies to the combined audio-video generation. Audio quality from the distilled model is slightly lower than from the dev checkpoint, but the speed advantage (inference in 12 steps vs 40+) makes it appropriate for rapid iteration.
+
+Common Issues and How to Address Them
+Audio-Video Drift
+If generated audio appears temporally offset from corresponding visual events, verify that frame count and audio duration are aligned before generation. Drift most commonly occurs when the audio reference clip used for conditioning has a different duration than the target video length. Use valid LTX-2.3 frame counts and match your audio clip to those durations.
+
+Low Audio Quality
+Indistinct or low-quality audio generation usually comes from underspecified prompts. If the text prompt doesn't describe the acoustic environment, the model generates generic ambient audio that may not match the visual context well. Add material-specific and spatial descriptors to the audio portion of your prompt.
+
+Synchronized but Semantically Mismatched Audio
+If the audio is synchronized at the event level but sounds wrong for the visual content (e.g., correct timing but wrong acoustic character), the prompt may not be specific enough about material properties or spatial context. Try adding environment descriptors: "in a large hall" vs "in a small room", "on dry pavement" vs "on wet gravel". These guide both the visual and acoustic generation toward consistent acoustic character.
+
+Conclusion
+Synchronized audio-video generation works because LTX-2.3's shared transformer architecture denoises both modalities simultaneously, allowing each to condition the other at every generation step. The result is audio that is acoustically coherent with the visual content rather than bolted on after the fact. Getting the best results requires treating audio description as a first-class element of your prompts, matching frame counts to valid LTX-2.3 values, and aligning audio and video durations before running audio-to-video generation.
+
+The LTX-2 repository includes full pipeline documentation for both A2VidPipelineTwoStage and TI2VidTwoStagesPipeline with audio enabled.
+
+2)
+Key Takeaways
+Foley LoRA for LTX-2.3-22B generates synchronized Foley and sound effects directly from silent video, covering impacts, footsteps, materials, machines, and weather, with no speech or music.
+Works video-to-audio (adds sound to a muted clip) and text-to-audio (generates sound from a description alone), keeping the input video fixed while only audio latents are generated.
+Recommended setup: LoRA strength 0.8–1.0, guidance 6.0, 30 steps, 960×544 @ 24fps, and the step-500 checkpoint for best loudness.
+AI-generated video looks stunning, but it usually arrives without sound. The Foley LoRA for LTX-2.3-22B changes that by generating synchronized, realistic sound effects directly from silent video.
+
+Whether you need footsteps, impacts, weather, water, or machines, this LoRA adds the audio layer that makes a scene feel real. No speech, no music bed — just Foley.
+
+See It In Action
+These examples show the Foley LoRA applied to a range of actions and materials. Each clip is generated from a text prompt that describes the visible source, action, and material.
+
+
+Fireball explosion: Deep boom, concussive blast, roaring flames.
+
+
+Glass smash: Heavy whoosh, sharp shatter, tinkling shards.
+
+
+Hydraulic press: Heavy hydraulic whirr, metal crunch, mechanical clank.
+
+
+Snow footsteps: Icy snow cracking, crisp crunchy footfalls.
+
+
+Rain close-up: Delicate drops, soft splashes, steady rain hiss.
+
+
+Factory robot: Servo whirrs, metallic clicks, pneumatic hisses.
+
+Side-by-side comparisons show the same real footage muted (left) and with Foley LoRA audio (right).
+
+
+Blacksmith hammering — muted vs. Foley LoRA.
+
+
+Wet slush footsteps — muted vs. Foley LoRA.
+
+
+Wooden boardwalk footsteps — muted vs. Foley LoRA.
+
+What It Does
+The Foley LoRA is a lightweight adapter for LTX-2.3-22B. It takes a silent video and generates a synchronized sound track of the actions you would actually hear.
+
+It is video-to-audio first. Feed it a muted clip and it returns the same clip with matching sound. It also works for text-to-audio Foley if you want to generate sound from a description alone.
+
+It does not add speech or music. It focuses on Foley and SFX — the layer of sound that grounds a scene in reality.
+
+Covered material families:
+
+Impacts & breaks: glass shatter, ceramic break, wood snap, metal hammer on anvil
+Footsteps & surfaces: snow crunch, wet slush, gravel, dry leaves, wooden boardwalk
+Materials & handling: rubber squeak, padded boxing gloves, keyboard clicks, cloth rustle
+Tools & machines: hydraulic press, metal-cutting machine, robot arm, chainsaw, arc welder
+Weather & water: rain on a roof, puddle splashes, wave crash, dripping water
+Ambient events: campfire, espresso pour, cathedral bell, sword draw
+How It Works
+The LoRA targets the audio attention blocks and the video-to-audio cross-attention in LTX-2.3-22B. During inference, the input video is kept fixed, and only the audio latents are generated.
+
+Training used roughly 5,374 short clips at 960×544, 24 fps, about 3.7 seconds each. The dataset combined a cleaned Foley rebuild with the FoleyBench academic dataset. Captions describe the visible action and explicitly exclude speech and music.
+
+The model trained for 3,000 steps, but the step-500 checkpoint is recommended for publication work because later checkpoints tend to over-suppress volume.
+
+When to Use It
+Use the Foley LoRA whenever you have a silent or muted clip that needs a sound bed. It is ideal for:
+
+Adding sound to AI-generated video from LTX-2.3 or other pipelines
+Replacing unwanted original audio with clean Foley
+Prototyping sound design quickly without sourcing stock libraries
+Generating material-specific sounds where the visual contact is clear
+It is not a substitute for dialogue synthesis, music generation, or final professional mixing. Use it for Foley and SFX layers.
+
+Get Started
+Recommended inference recipe:
+
+Base model: LTX-2.3-22B
+LoRA strength: 0.8–1.0
+Guidance scale: 6.0
+Inference steps: 30
+Resolution: 960×544 @ 24 fps
+Frame count: 1 + 8×n (89 frames is the main training bucket; tested up to 169)
+STG: scale 1.0, block [29], mode stg_av
+Checkpoint: step 500 (best loudness)
+Prompting tip:
+Write one to three dense sentences that name the action, material, acoustic character, and timing. End with: No speech is present. No music is present.
+
+Example:
+
+A sledgehammer smashes a glass bottle: a heavy whoosh, a sharp glass shatter and tinkling shards. No speech is present. No music is present.
+
+Base negative prompt:
+
+music, melody, song, singing, vocals, score, soundtrack, speech, dialogue, talking, narration, muffled, dull, distant, low-pass filtered, underwater, distorted, clipped, static, room tone only, silence, generic sound effect
+
+Get the model and workflow:
+
+Model: Lightricks/LTX-2.3-22b-LoRA-Foley-V2A on Hugging Face
+
+ComfyUI nodes: ComfyUI-LTXVideo on GitHub
+
+Base model: Lightricks/LTX-2.3 on Hugging Face
+
+Credits
+Demo footage sources:
+
+Side-by-side comparison clips are from Pexels under the Pexels Free License.
+Hero example clips were generated end-to-end with no stock footage: Seedream v5 Pro (text → still) → LTX-2.3 I2V (still → muted video) → Foley LoRA v4 (video → audio).
+Publishing assets, ComfyUI workflows, and the model card are included in the Hugging Face release.
+Acknowledgments:
+
+Base model: Lightricks/LTX-2.3
+Training infrastructure: LTX-2 Community Trainer
+Dataset: FoleyBench (CC BY-NC-SA) and a curated Foley rebuild set
+License: LTX-2 Community License. Dataset components may carry additional terms.
+3)
+Key Takeaways
+Video prompts require chronological action descriptions, explicit camera direction, and concrete visual details — unlike image prompts, which can list attributes in any order, because the model must maintain consistency across dozens of frames over time.
+The seven most common mistakes are: vague descriptions, non-chronological order, too many competing elements, missing camera and lighting direction, abstract evaluative language, expecting multi-scene output, and skipping prompt enhancement.
+A reliable pre-generation checklist covers specificity, chronological order, length under 200 words, explicit camera direction, lighting description, single continuous shot, and enough subject detail for frame-to-frame consistency.
+The gap between a mediocre AI-generated video and a good one usually comes down to the prompt. Video generation models are highly sensitive to how you describe the scene, and common mistakes in prompt structure produce predictable failure modes: motion that doesn't match the subject, awkward camera behavior, inconsistent quality across the clip, or outputs that technically fulfill the prompt but miss the intended result.
+
+This guide covers the most common prompting mistakes, why they cause the specific problems they do, and how to fix them — with examples drawn from LTX-2.3's behavior and prompting documentation.
+
+Mistake 1: Treating Video Prompts Like Image Prompts
+The Problem
+Image generation models reward rich noun phrases describing visual aesthetics: lighting, color grading, depth of field. Video models need to know what happens over time. A prompt optimized for image generation will produce static-feeling video with minimal motion or motion that seems arbitrary rather than purposeful.
+
+The Fix
+Add temporal structure to your prompts. Describe the arc of the clip explicitly: what the scene looks like at the start, how it transitions, and what state it ends in. Use progressive language: "begins with," "then," "as the camera moves."
+
+The LTX-2.3 prompting documentation recommends writing prompts in the same order events should appear on screen. If you want a character to walk into frame and then sit down, describe those events in that order.
+
+Example
+Weak: "A woman in a red dress, cinematic lighting, high detail"
+
+Stronger: "A woman in a red dress walks into a sunlit kitchen from the left, moves to the counter, and begins preparing coffee. The camera follows her movement from behind at a slight distance."
+
+Mistake 2: Underspecifying Motion
+The Problem
+Video generation models infer motion from context when you don't describe it explicitly. Without specific motion guidance, the model defaults to the most statistically common motion for the described scene, which is often subtle camera drift or generic subject movement that doesn't match the intended creative direction.
+
+The Fix
+Describe subject motion and camera motion separately. Subject motion: what is the subject doing, how fast, in what direction. Camera motion: what is the camera doing, whether it's moving, and how.
+
+LTX-2.3 is trained to generate temporally coherent video that matches detailed motion descriptions. The model responds to cinematographic camera descriptors: dolly in, pan left, tracking shot, static camera, slow push-in. When both subject and camera motion are specified, the output is more directed.
+
+Example
+Underspecified: "A dog running in a field"
+
+Specified: "A golden retriever sprints across an open field, the camera tracking alongside it from a low angle. Motion is fast and fluid. As the dog reaches a tree, it slows and looks back."
+
+Mistake 3: Including Conflicting Descriptions
+The Problem
+Prompts that contain contradictory elements cause the model to average competing signals rather than commit to either. Common conflicts: describing both fast and slow motion, specifying two incompatible camera behaviors, or describing visual properties that don't coexist in training data.
+
+The Fix
+One subject, one primary action, one camera behavior. The LTX-2.3 prompting documentation recommends keeping prompts focused. If you need multiple elements, structure the prompt so they occur at different times in the clip, not simultaneously.
+
+Example
+Conflicting: "A fast action sequence with slow motion and dramatic freeze frames" (conflicting speed descriptors)
+
+Fixed: "A fighter lands a punch in slow motion. The impact frame holds for a beat, then the clip resumes at normal speed as they pull back."
+
+Mistake 4: Ignoring Camera Type and Position
+The Problem
+Without camera specification, the model picks a camera type and position consistent with the scene. This is usually a mid-level, stationary or gently drifting camera. It produces functional but visually generic output. If you have a specific visual style in mind — low angle, aerial, close-up, handheld — omitting it means the model won't produce it.
+
+The Fix
+Include camera type, position, and movement in every prompt. LTX-2.3 supports camera direction through prompt language. Relevant camera descriptors: "low angle," "aerial," "close-up," "tracking shot," "handheld," "static camera," "dolly in," "pan left."
+
+Example
+Generic: "A chef prepares food in a restaurant kitchen"
+
+Specified: "A chef dices vegetables in a busy restaurant kitchen. Close-up shot on the hands and knife. The camera remains static. Warm overhead lighting. Background activity is blurred."
+
+Mistake 5: Over-Prompting With Too Many Elements
+The Problem
+Prompts that describe five subjects, three camera behaviors, and detailed background activity exceed what the model can reliably satisfy. Video generation models have a finite capacity for conditioning. Overloading the prompt causes the model to satisfy the most statistically common subset of conditions while ignoring less-common modifiers.
+
+The Fix
+Prioritize and simplify. A focused prompt with one subject, clear action, and a single distinct visual quality consistently outperforms a complex prompt that lists every detail. Generate separate clips for complex scenes and combine them in post-production. LTX-2.3 provides the Retake pipeline specifically for fixing specific segments without regenerating entire clips.
+
+Mistake 6: Generating Without Image Conditioning for Character-Specific Scenes
+The Problem
+When you need a specific character, environment, or object to appear consistently, text description alone is insufficient. The model generates a plausible instance of whatever you describe, not a specific instance. Two clips generated from the same character description will produce different characters unless conditioning enforces consistency.
+
+The Fix
+Use image conditioning to anchor the generation to a reference visual. LTX-2.3 pipelines support automatic prompt enhancement tools designed to improve prompt quality. The TI2VidTwoStagesPipeline accepts an image input that replaces the first frame with a specific reference, propagating that visual identity through the generated clip. For multi-clip consistency, use the same reference image as conditioning across all clips in the sequence.
+
+Mistake 7: Not Using Prompt Enhancement Tools
+The Problem
+Raw prompts often lack the level of detail that video generation models need to produce high-quality output. Most users write prompts that describe what they want to see but omit visual qualities, lighting conditions, spatial relationships, and motion specifics that improve output quality.
+
+The Fix
+LTX-2.3 pipelines support automatic prompt enhancement using a Gemma language model. The enhancement step expands your prompt with relevant visual detail before it's passed to the video generation model. This is enabled by default and improves output quality for most prompts without requiring any changes to how you write them.
+
+You can also manually improve prompts by following the structure outlined in the pipeline documentation: scene description, then subject action, then camera behavior, then visual quality descriptors. This order mirrors how the model was trained to process prompt content.
+
+Mistake 8: Ignoring Additional Control Tools
+The Problem
+When text prompts don't produce the creative control you need, many users continue iterating on prompt wording rather than using the structural control tools available. This leads to many generations with incremental adjustments that may never produce the specific result you're targeting.
+
+The Fix
+For more precise creative direction, LTX-2.3 also offers image conditioning (anchoring the first frame to a reference image), IC-LoRA control modes (using pose skeletons, depth maps, or edge maps from existing video as structural references), and fine-tuning (training a LoRA on specific visual content for character or style consistency). These tools address structural control problems that prompt wording alone can't solve. For prompt structure and examples specific to LTX-2.3, see the prompting guide linked at the top of this post.
+
+
+
+4)
+Key Takeaways
+LTX-2.3's text encoder responds to domain-specific shorthand — VFX terms (rotoscope, matte painting, rack focus), animation terms (contact/breakdown poses, ease-in/ease-out), and restoration terms (telecine, gate weave, Kodachrome) — more precisely than generic descriptions.
+Prompts stay under 200 words in one flowing paragraph, starting with the action, and follow seven components: action, movement, appearance, environment, camera, lighting, and any sudden changes.
+When combining domains, rank them — name the primary vocabulary first and use the others only as secondary/tertiary qualifiers — since equal weighting makes the model average between them instead of committing.
+Prompt quality determines output quality in LTX-2.3, and the fastest way to raise prompt quality is to switch from generic descriptive language to the vocabulary your target domain already uses.
+
+Compositors, animators, and restorers each have a shorthand (matte, hold, telecine) that names shots and behaviors precisely. This guide maps that vocabulary onto LTX-2.3 prompt structure, gives before/after examples for each domain, and documents the common mistakes that emerge when domain vocabularies get mixed.
+
+Prompting Fundamentals for LTX-2.3
+LTX-2.3 is a DiT-based audio-video foundation model with a Gemma 3 multilingual text encoder using multi-layer feature aggregation and learnable registers (thinking tokens).
+
+The text encoder's job is to translate your prompt into conditioning signals for the 48 shared transformer blocks that drive video generation. That means how you phrase the prompt matters as much as which entities you name.
+
+How LTX-2.3 interprets language
+
+LTX-2.3 prompt guidance is explicit: focus on detailed, chronological descriptions of actions and scenes; include specific movements, appearances, camera angles, and environmental details, all in a single flowing paragraph; start directly with the action; keep descriptions literal and precise; think like a cinematographer describing a shot list; keep within 200 words. Automatic prompt enhancement is available via an enhance_prompt parameter on the pipelines.
+
+Use it to expand shorthand prompts, but for domain-specific work, hand-writing the prompt in the target vocabulary usually beats enhancement.
+
+Structure of a strong LTX-2.3 prompt
+
+A strong LTX-2.3 prompt has seven documented components: (1) the main action in a single sentence, (2) specific details about movements and gestures, (3) character or object appearances described precisely, (4) background and environment details, (5) camera angles and movements, (6) lighting and colors, and (7) any changes or sudden events.
+
+Domain vocabulary attaches at components 5 and 6 primarily, with secondary attachment at 4 (environment).
+
+VFX Vocabulary: Prompt Like a Compositor
+VFX vocabulary reaches back to optical compositing and forward to modern node-graph tools. Naming shots the way a compositor names them gives LTX-2.3's text encoder tokens the model has seen paired with the corresponding visual behavior during training.
+
+Compositing and matte painting terms
+
+Compositing terms name the layered structure of a shot. "Matte painting background" reads as a large static painted-look environment. "Bokeh-heavy foreground plate" reads as a soft-focus foreground layer. "Rack focus from background matte to foreground character" reads as a specific defocus transition. These aren't marketing phrases. They are the terms a real production shot description would use, and they steer the model toward matching aesthetics.
+
+Rotoscope, tracking, and camera terms
+
+Rotoscope terminology names the isolation of a subject against its background. "Rotoscoped subject on plate" reads as a clean-edged foreground element. Tracking terminology ("locked-off camera", "dolly-in on subject", "handheld tracking shot", "steadicam glide") maps onto documented camera-control LoRAs in the LTX ecosystem: LTX-2-19b-LoRA-Camera-Control-Dolly-In, -Dolly-Out, -Dolly-Left, -Dolly-Right, -Jib-Up, -Jib-Down, -Static. When you use a camera LoRA, explicitly describe the intended camera movement in the prompt.
+
+VFX prompt example: before and after
+
+Before (generic): "A person walking through a forest, cinematic look."
+
+After (VFX vocabulary): "Rotoscoped subject in a wide two-shot, mid-frame, walking screen-left to screen-right across a matte-painted forest background. Locked-off camera at eye level. Volumetric backlight from screen-right through the canopy, mist floor pass at ankle height. Muted teal-and-gold palette. Cut-in on the subject's hand brushing a fern at second two."
+
+Animation Vocabulary: Prompt Like an Animator
+Animation vocabulary handles the timing and dynamics of motion. An animator describes a walk cycle in terms of contact, down, passing, and high positions, not "person walking".
+
+2D vs. 3D animation directives
+
+2D animation vocabulary reads as flat: "hand-drawn linework", "cel-shaded flat color", "limited animation with held frames", "ink-and-paint style". 3D animation vocabulary reads as depth: "posed on threes", "rigged character walk cycle", "sub-surface skin scatter", "arc of motion following the ball path". The two vocabularies produce visibly different outputs from LTX-2.3, and mixing them produces mixed results. Pick one and stick with it per shot.
+
+Timing, easing, and pose terminology
+
+Timing terminology names the motion curve. "Ease-in to a hold, ease-out into the next action" describes a paced two-beat motion. "Snap to pose, hold two frames, drift back" describes a sharper entry with a soft settle. Pose terminology ("contact pose", "extreme pose", "breakdown pose") attaches to the pose-control LoRA family (LTX-2-19b-IC-LoRA-Pose-Control) and reads directly to the encoder.
+
+Animation prompt example: before and after
+
+Before (generic): "A cartoon character throws a ball."
+
+After (animation vocabulary): "Cel-shaded 2D character in mid-shot, flat colors, thick ink linework. Anticipation frame at frame one, character coils back, arm cocked behind head. Snap to release pose at frame six, arm extended fully. Follow-through drift for six frames past release, arm relaxing. Ball trails a stretched motion streak along an arc from screen-left to screen-right. Locked-off camera, three-quarter angle. Warm afternoon palette."
+
+Restoration Vocabulary: Prompt Like a Colorist
+Restoration vocabulary handles the material properties of the medium: the film stock, the tape era, the color science.
+
+Grain, telecine, and film-emulation terms
+
+Grain terminology names the noise character. "Fine grain, Kodachrome-tight" reads as low-noise saturated. "Coarse silver-halide grain, black-and-white 16mm" reads as heavy monochrome noise. Telecine terminology names the transfer process. "Telecine flicker, gate weave, edge halation" reads as archival-transfer artifacts. Film-emulation terms ("Ektachrome", "Fuji Reala", "Portra") pull specific color-response curves the model has seen in training data.
+
+Color science and palette directives
+
+Color science vocabulary is precise. "Log-encoded, wide-gamut, muted contrast" reads as a professional-grade base image. "sRGB-clipped highlights, crushed blacks" reads as a consumer-grade final image. "Complementary teal-and-orange grade" reads as the widespread modern feature-film palette. These terms pull period-accurate and style-accurate palettes from the encoder.
+
+Restoration prompt example: before and after
+
+Before (generic): "An old-looking video of a couple dancing."
+
+After (restoration vocabulary): "Kodachrome-emulation palette, warm mid-tones, faint gate weave. Two dancers in mid-shot, three-quarter angle, filmed on 16mm in the mid-1960s. Fine silver-halide grain overlay. Rack focus from the woman's face at frame one to the man's face at frame twenty. Telecine flicker every ninety frames. Complementary teal-and-orange grade, no supersaturated primaries."
+
+Building a Cross-Domain Prompt Template
+Cross-domain prompting layers the three vocabularies into a single 200-word prompt when a shot legitimately combines them: a rotoscoped VFX plate composited over an animated background, restored with a period-accurate palette, for example. The layering has to stay disciplined or the encoder receives conflicting signals.
+
+A workable template: open with the domain-primary vocabulary (whichever dominates the shot), attach the second domain as an environmental or material qualifier, and reserve the third domain for lighting or grade only.
+
+Example: "Rotoscoped subject (VFX-primary) on a hand-drawn cel-shaded background (animation-secondary), Kodachrome-emulation palette with fine grain overlay (restoration-tertiary)."
+
+Common Mistakes When Mixing Domain Vocabularies
+Mixing domain vocabularies produces the most common failure mode: the model averages between the vocabularies rather than committing to one.
+
+Vocabulary-strength mismatch. Naming three domains equally in the prompt leaves the encoder with no primary. Rank the domains and name the primary first and most.
+
+Anachronistic combinations. "1920s Kodachrome grade" is anachronistic — Kodachrome wasn't introduced until 1935. Verify period-vocabulary consistency before prompting.
+
+Camera-vocabulary-and-LoRA misalignment. When using a camera LoRA, explicitly describe the intended movement in the prompt to match.
+
+Summary
+LTX-2.3 prompt quality rises when the prompt uses vocabulary from the target creative domain. VFX vocabulary names layers, mattes, and rotoscope structure. Animation vocabulary names timing, poses, and animation principles. Restoration vocabulary names film stock, color science, and telecine artifacts.
+
+Prompts should stay under 200 words, use a single flowing paragraph, start with the action, and match the loaded LoRAs. Rank vocabularies when combining domains and name the primary first. See the LTX-2 prompt guide for more, or github.com/Lightricks/LTX-2 for example prompts alongside each pipeline entry point.
+5))
+Today we’re shipping the End-of-January LTX-2 drop, a set of updates focused on what builders have been asking for most: more control in real-world workflows. This work is built in the open and shaped by ongoing community feedback.
+
+What's shipping in this drop:
+
+Gemma text encoding nodes: easier, faster prompt conditioning
+We saw a recurring pain point around Gemma, the model we use for text encoding. While it delivers high-quality encodings, its large memory footprint means it often needs to be unloaded and reloaded from VRAM. On consumer hardware, that makes prompt iteration unnecessarily slow, especially when prompts change frequently.
+
+To address this, we’re introducing new nodes in the LTXVideo ComfyUI suite that remove Gemma from the critical path.
+
+
+
+New nodes:
+LTXVSaveConditioning / LTXVLoadConditioning
+Save and load prompt encodings without reloading Gemma. This is especially useful for workflows that reuse a small set of prompts, like Detailer flows where the effective prompt is often empty or static.
+
+Gemma API Text Encoding (LTX)
+A new node that performs Gemma encoding through our API. This endpoint is completely free and exists specifically to help the community run LTX locally.
+
+Encoding typically completes in under a second and avoids loading Gemma into local VRAM altogether, even when prompts change. For many workflows, this removes the single biggest bottleneck in prompt iteration.
+
+Note: this node handles text encoding only. Prompt enhancement, if desired, should happen before encoding.
+
+In early testing, community members reported a noticeable shift in how usable prompt iteration felt. By removing the need to repeatedly load Gemma into VRAM, changing prompts stopped being a costly operation and became part of the normal workflow. The result was faster iteration loops, more prompt experimentation, and less pressure to “get it right” on the first try, especially on consumer GPUs.
+How to use it:
+Obtain an API key from our console
+Configure the node with:
+api_key: your LTX API key
+prompt: the text you want to encode
+ckpt_name: the LTX checkpoint used for encoding (for example, ltx-2-19b-dev-fp8.safetensors). This should match the model used later in the pipeline
+Use the output like any other text encoding node. It produces embeddings that connect directly to downstream nodes.
+
+Multimodal Guider: independent control of prompt vs cross-modal alignment
+The Multimodal Guider, an extension of Classifier-Free Guidance (CFG), gives you fine-grained control over how tightly audio and video are coupled.
+
+To understand why this matters, it helps to look at standard CFG in text-to-video models. Typically, the model generates two predictions: one conditioned on your prompt and one on a negative prompt. The difference between them represents the “direction” of your intent, which is then amplified to enforce prompt adherence.
+
+With the Multimodal Guider, we generalize this idea across modalities and guidance strategies. Under the hood, the system can make up to four model calls to construct guidance that pushes the model away from multiple undesirable directions.
+
+
+We expose three independent guidance dials, each configurable per modality:
+
+CFG guidance (cfg > 1)
+Pushes the model toward the positive prompt and away from the negative prompt. This controls prompt adherence and semantic accuracy. Each modality can have its own CFG scale.
+
+Spatio-Temporal Guidance (stg > 0)
+Pushes the model away from a perturbed, degraded version of itself to reduce artifacts, especially the breakup of rigid objects. This is based on the STG technique described here. Each modality can be tuned independently.
+
+Cross-modal guidance (modality_scale > 1)
+Pushes the model away from versions where modalities ignore each other. This controls synchronization. Higher values enforce tighter alignment, which is useful for lip-sync or rhythmic motion. Lower values allow looser, more natural coupling.
+
+By separating these controls, you can now tune prompt accuracy, visual stability, and cross-modal synchronization independently.
+
+
+Practical tuning tips:
+Increase cfg when visual style or object fidelity matters most
+Increase stg if you see structural artifacts or object breakup
+Adjust modality_scale to balance synchronization versus natural motion
+Additional parameters:
+skip_blocks: attention layers to disable in the perturbed model used for STG. Use layer 29 unless you are intentionally experimenting
+skip_step: periodically skips diffusion steps for a modality
+0: no skipping
+1: skip every other step
+2: skip two out of every three steps
+rescale: normalization after applying guidance
+0: no normalization
+1: full renormalization of the CFG-STG-MultiModal prediction to have the norm of the norm of the positive-prompt prediction
+values between 0 and 1: partial normalization
+This is especially helpful for preventing oversaturation when using high CFG or STG values
+perturb_attn: this Boolean controls whether the perturbed model (the one we push way from during STG guidance) is perturbed for this modality or not. Normally set it to True. 
+cross_attn: this Boolean controls whether the cross attention layers from this modality to the other modality is active or not. Normally set it to True. 
+Trainer improvements for IC-LoRA: faster iteration, better memory behavior
+We shipped several trainer improvements aimed at making fine-tuning more practical on real hardware:
+
+Better memory behavior in common training workflows
+Faster iteration loops
+More predictable training on local or constrained GPUs
+Inference is now roughly 2x faster, depending on video length and resolution.
+
+How it works:
+The reference video is first downscaled, usually by 2x, and used for video-to-video generation. This reduces the compute cost of cross-attention layers, leading to significant speedups. At inference time, the same approach is used, with RoPE aligned to the smaller grid.
+
+IC-LoRA Union Control
+As a followup to the trainer improvements, we trained a new IC-LoRA union control that works on a small grid while also supporting all three conditions: depth, pose, and edges - automatically choosing the right condition given the provided input. To use this new feature, update your Comfy to the latest version and use this Comfy workflow.
+
+Try it, break it, give us your feedback
+If you’re building on LTX-2, your feedback feeds directly into the roadmap. Test the new drop, share results, and flag what still feels brittle in Discord. The faster you surface sharp edges, the faster we can sand them down.
+6))
+
+
+Key Takeaways
+LoRA or full fine-tune? LoRA on one GPU covers styles, effects, and specific subjects or motions; full fine-tuning reshapes the model itself and needs a multi-GPU H100 cluster with FSDP.
+Check hardware and pairings before you write a config. 80GB+ NVIDIA on Linux for the standard config, or the low-VRAM config with INT8 quantization for 32GB cards like the RTX 5090.
+Five steps, one framework. Preprocess with process_dataset.py, pick a mode by setting is_generated per modality, target the right attention layers, launch with train.py, and generate through ltx-pipelines.
+You fine-tune the LTX model when prompting stops getting you there: a specific style, a repeatable camera behavior, a subject the base model does not know.
+
+For most of those goals a LoRA trained on a single GPU is enough, and full fine-tuning is only worth its multi-GPU cost when you are reshaping the model's core behavior. This guide walks through both paths on LTX-2.5, from hardware and dataset prep to launching a run and generating with your trained weights.
+
+Everything here uses the open-source LTX Trainer, which handles LoRA training, full fine-tuning, and in-context LoRA through one configuration-driven framework. Before the first command, decide which kind of training your goal actually needs, because that choice sets your hardware bill.
+
+LoRA or full fine-tuning?
+LoRA and full fine-tuning solve different problems at very different costs. A LoRA adds small adapter layers to a frozen base model, so it trains fast, fits on a single GPU, and produces a lightweight file you can attach at inference. Full fine-tuning updates every parameter in the model, which unlocks deeper change but demands a multi-GPU cluster.
+
+When LoRA is enough
+LoRA is the right default for styles, effects, and specific subjects or motions. Because it trains only adapter layers on top of a frozen base, a standard LoRA learns a look or a behavior efficiently and ships as a small file. The LTX Trainer defaults to LoRA (training_mode: "lora"), and it is where almost every project should start.
+
+When to fully fine-tune
+Full fine-tuning is for reshaping the model itself, not teaching it one trick. Setting training_mode: "full" updates all model parameters, and the documentation is explicit about the cost: it requires multiple high-end GPUs, for example 4 to 8 NVIDIA H100 80GB cards, with distributed training through FSDP. Reach for it only when adapter-based training genuinely cannot express what you need.
+
+What is IC-LoRA?
+IC-LoRA, or in-context LoRA, learns a transformation from paired videos rather than a style from single clips. It concatenates pre-encoded reference latents to the target sequence, so the model learns to turn a reference into a target: depth or pose control, colorization, deblurring, and style transfer. Use IC-LoRA when your goal is video-to-video control, not just a new appearance.
+
+What do you need before you start?
+Fine-tuning LTX-2.5 is a Linux and NVIDIA workflow with a real hardware floor, so confirm your setup before writing a config. This prerequisites check saves you from a run that fails an hour in.
+
+Hardware and VRAM
+Hardware is the gating factor. The standard LTX Trainer configuration for LTX-2.5 targets an NVIDIA GPU with 80GB or more of VRAM on Linux; the repo is tested against Python 3.12 or newer, CUDA above 12.7, and PyTorch ~=2.7. Linux is not a preference here, the trainer depends on triton, which is Linux-only.
+
+For 32GB cards such as the RTX 5090, the trainer ships a low-VRAM config (configs/t2v_lora_low_vram.yaml) that enables INT8 quantization and other memory optimizations, so single-GPU LoRA training is reachable on high-end consumer hardware. Full fine-tuning stays firmly in multi-GPU territory.
+
+Checkpoint and text encoder
+LTX-2.5 training needs two matched pieces: the model checkpoint and the correct Gemma text encoder. LTX-2.5 uses an LTX-specific fine-tuned Gemma 4 12B encoder and does not accept Google's vanilla Gemma 4, while LTX-2.3 uses Gemma 3. The pairing is not interchangeable, the model and its encoder were trained together, so substituting either one degrades adherence.
+
+The main LTX-2.5 release ships as a split, Comfy-aligned pack, one safetensors file per component (transformer, text encoder, VAE) rather than the single monolithic file LTX-2.3 used. Your config names the components you're loading.
+
+If your goal is deep adaptation rather than a style or a subject, start from LTX-2.5-Pre-Trained instead of the released model. It's the raw, non-SFT base, published specifically for aggressive fine-tuning, and it bundles the 22B DiT with the video VAE, audio VAE, vocoder, and duration head alongside the matching Gemma 4 encoder.
+
+Fine-tuning the SFT model when you meant to reshape the base is a common way to fight the model's existing preferences instead of replacing them.
+
+Install the trainer from the repository before you begin. Installing ltx-kernels requires uv_build>=0.9.8 and a working CUDA compiler (nvcc) matching your installed PyTorch, check both first, because this is where most setups fail:
+
+git clone https://github.com/Lightricks/LTX-2.git
+cd LTX-2
+uv sync --frozen
+source .venv/bin/activate
+
+Step 1: Prepare your dataset
+Dataset preparation converts your raw clips into the preprocessed latents the trainer reads. You run process_dataset.py with your resolution buckets, the model path, and the text-encoder path, and it writes encoded latents and text embeddings to disk.
+
+uv run python scripts/process_dataset.py dataset.json \
+
+   --resolution-buckets 768x768x25 \
+
+   --model-path /path/to/ltx-checkpoint.safetensors \
+
+   --text-encoder-path /path/to/gemma-root
+
+Note the frame count in the bucket. The LTX-2.5 Video VAE enforces the rule (F-1) % 8 == 0, so 25 frames is valid while an arbitrary count like 30 is not. Choose bucket frame counts that satisfy the constraint, or preprocessing will not produce usable latents. On a split LTX-2.5 pack, also pass the separate video and audio VAE paths, as the dataset preparation guide details.
+
+Step 2: Pick a training mode
+The LTX Trainer expresses every training mode through one flexible strategy, configured per modality rather than by choosing a separate class. You set is_generated: true on the modality the model should learn to generate and is_generated: false on any modality that acts as frozen conditioning, then add optional conditions like first_frame or reference.
+
+A basic text-to-video LoRA looks like this:
+
+training_strategy:
+
+ name: "flexible"
+
+ video:
+
+   is_generated: true
+
+   latents_dir: "latents"
+
+ audio:
+
+   is_generated: true
+
+   latents_dir: "audio_latents"
+
+The same framework covers image-to-video (add a first_frame condition), video extension (prefix or suffix), audio-to-video (freeze audio with is_generated: false), and video-to-audio Foley (freeze video). Picking a mode is picking which modality is generated and which conditions apply.
+
+Step 3: Configure the run
+Configuration is where you set the training mode and the LoRA target modules. Target modules decide which transformer layers receive adapters, and the right choice depends on whether your training touches both modalities. For any mode involving both video and audio, use short patterns so adapters land on video, audio, and cross-modal attention:
+
+target_modules:
+
+ - "to_k"
+
+ - "to_q"
+
+ - "to_v"
+
+ - "to_out.0"
+
+For video-only IC-LoRA, target the video attention and feed-forward layers explicitly instead, and for audio-only modes target the audio_ modules. Getting this wrong is a quiet failure: an audio-only LoRA that uses short patterns will also adapt video layers you never meant to touch. To train on a 32GB card, start from the trainer's low-VRAM config so INT8 quantization is enabled from the first step.
+
+Step 4: Launch and monitor
+Launching a run is a single command pointed at your config file. The trainer reads the YAML, loads your preprocessed latents, and starts training:
+
+uv run python scripts/train.py config.yaml
+
+Watch validation samples as training proceeds and stop when the LoRA reproduces your target without overfitting the dataset. You can generate audio during validation even when you are not training the audio branch, which is useful for checking that a video-only LoRA has not degraded synchronized sound. The monitoring guide covers reading these signals in detail.
+
+Step 5: Run inference with your model
+After training, you generate with your weights through the ltx-pipelines package, which loads custom LoRAs through its loras parameter. Match the pipeline to the mode you trained: standard text-to-video, image-to-video, and extension LoRAs run on the two-stage or one-stage pipelines, while IC-LoRA control runs on the IC-LoRA pipeline. Attaching a trained adapter is a matter of passing its path, as the adapter guide shows.
+
+What goes wrong most often?
+Most failed fine-tuning runs trace to a handful of avoidable mistakes. Invalid frame counts in your resolution buckets top the list, because a bucket that violates (F-1) % 8 == 0 produces latents the trainer cannot use. A mismatched text encoder is next: pairing LTX-2.5 with vanilla Gemma 4 instead of the LTX fine-tuned encoder breaks conditioning. Wrong target modules quietly train the wrong layers. And underestimating VRAM sends a standard config out of memory on a card that needed the low-VRAM path.
+
+If your hardware cannot meet the 80GB floor and the 32GB low-VRAM path still does not fit, you do not have to abandon LTX-2.5. The hosted LTX API runs generation in the cloud with no local GPU, which is a practical on-ramp while you plan a training setup, though the API serves inference rather than training.
+
+Summary
+Fine-tuning LTX-2.5 starts with one decision: LoRA for styles, effects, and specific subjects on a single GPU, or full fine-tuning to reshape the model on a 4-to-8 GPU H100 cluster with FSDP.
+
+The LTX Trainer runs every mode through one flexible strategy, configured by setting is_generated per modality and adding conditions. Standard training targets an 80GB NVIDIA GPU, and a low-VRAM config with INT8 quantization brings LoRA training to 32GB cards.
+
+Prepare data with process_dataset.py using frame counts that satisfy (F-1) % 8 == 0, launch with train.py, and generate through ltx-pipelines with the loras parameter. Match the text encoder to your model version: the LTX fine-tuned Gemma 4 for LTX-2.5, Gemma 3 for LTX-2.3 — and start from LTX-2.5-Pre-Trained if you're fully fine-tuning rather than adapting.
+
+Ready to train your first model? Start with the first-LoRA walkthrough and the new LTX Trainer.
+
+Key Takeaways
+LTX-2.3 Fast mode generates up to 20 seconds of 4K video at 50fps, running fully locally on consumer GPUs via LTX Desktop — no API fees, no per-second charges, and your IP stays on your machine.
+Prompt specificity drives output quality — describe camera movement, lighting, subject action, and visual style explicitly rather than leaving decisions to the model.
+Fast mode prioritizes speed. Pro mode delivers higher fidelity — sharper detail, truer color, and smoother motion. For final delivery or hero shots, Pro mode is worth the extra render time.
+‍
+
+You can now generate broadcast-quality videos up to 20 seconds long using LTX-2.3 in Fast mode, running locally on consumer GPUs for free. This guide walks you through setup, generation, and production techniques that work.
+
+What Is LTX-2.3? The Basics
+LTX-2.3 is a 22B parameter multimodal model built for video creation at scale. It outputs up to 4K resolution at 50fps, which means you get crisp, smooth footage without the render times competitors demand.
+
+Two modes define your workflow:
+
+Fast mode gets you 20 seconds of video. This is where most creators operate. You trade nothing in quality; you gain speed and cost efficiency. Fast mode costs roughly 1/5 to 1/10 what similar models charge.
+
+Pro mode gives you 10 seconds of higher-fidelity output. Use Pro when you're crafting hero shots that demand maximum detail, or when you're working with complex visual narratives that need extra processing time.
+
+The real advantage? LTX-2.3 runs fully locally on your hardware via LTX Desktop. No API calls. No per-second fees. Your videos, your compute, your IP protection.
+
+System Requirements & Setup
+Hardware
+
+You'll need a GPU with at least 32GB VRAM for full local inference with the bf16 model. If you're on a lower-VRAM card, you'll need a quantized variant (GGUF or fp8). Pro mode benefits from A100/H100-class hardware.
+
+CPU and RAM matter less than you'd think. A modest processor and 16GB system RAM are sufficient. LTX-2.3's architecture is memory-efficient compared to larger foundation models.
+
+Installing LTX Desktop
+
+Download LTX Desktop from the official Lightricks website (it's free for individual creators).
+Follow the installer for your OS. Setup takes under five minutes.
+On first launch, LTX Desktop downloads the open-weights model from HuggingFace (~5M downloads and counting). This is a one-time download, roughly 40-50GB depending on precision.
+You're ready to generate.
+Alternative: ComfyUI
+
+If you prefer a node-based workflow, LTX-2.3 integrates with ComfyUI. Install the LTX-2 custom node, point it to your local weights, and build your generation graphs. This path suits developers and technical creators who value workflow flexibility.
+
+Step-by-Step: Generating Your First 20 Second Video
+1. Craft Your Prompt
+LTX-2.3 responds to descriptive, visual language. Avoid vague instructions.
+
+Good prompt: “A minimalist desk with a coffee cup, morning light streaming through a window, shallow depth of field, warm color grading.”
+
+Weak prompt: “A desk with coffee.”
+
+Be specific about:- Camera movement (static, slow pan, push-in)- Lighting (time of day, color temperature, shadows)- Subject action (what happens in the 20 seconds)- Visual style (cinematic, documentary, stylized)
+
+2. Launch Generation
+Open LTX Desktop and select Fast mode to stay within the 20-second window. Paste your prompt into the input field.
+
+Set your resolution. 1080p renders quickly. 4K is possible but uses more VRAM and extends generation time. Start with 1080p while you dial in your prompts.
+
+Frame rate: 24 or 25fps is the standard starting point and supports the full 20-second maximum duration.
+
+48/50fps is available for smoother motion but comes with tradeoffs — shorter maximum clip length and higher VRAM requirements.
+
+Start at 24/25fps unless you specifically need high-frame rate output and can work within the duration limits.
+
+Click Generate.
+
+3. Wait (Not Long)
+Fast mode generation time varies significantly depending on your GPU and target resolution. Expect longer times at 4K on consumer hardware — 1080p is recommended for faster iteration.
+
+This is where the increased inference speed over previous versions matters. You're not sitting idle for an hour.
+
+The generated video appears in your output folder as an MP4.
+
+4. Sync Audio If Needed
+LTX-2.3 supports synchronized audio-video generation. If you want your video and voiceover or music to lock together:
+
+Prepare your audio file (WAV or MP3).
+
+In LTX Desktop, select the audio-to-video option and upload your track.
+
+LTX-2.3 generates video that matches the audio's pacing and emotional arc. The Multimodal Guider lets you control how much the audio influences the visual output versus how much cross-modal alignment matters.
+
+This is particularly useful for explainer videos, podcasts with visuals, or music-driven content.
+
+5. Export and Refine
+Your video is generated in standard codec (H.264) and ready for most platforms. No transcoding needed.
+
+If you need color grading or final polish, export to your NLE (Premiere, Final Cut, DaVinci Resolve) and compose. LTX videos integrate cleanly into professional workflows because the output quality meets broadcast standards.
+
+Pro Tips for Better 20 Second Videos
+Batch Processing
+
+Generate three to five variations of the same prompt by tweaking one detail at a time (different lighting, different camera move, different subject action). You'll develop instinct for what prompts produce what results. LTX-2.3's speed makes iteration practical.
+
+Prompt Engineering for Longer Feels
+
+20 seconds can feel short. Compensate with slow camera movements, extended transitions, and descriptive staging. A prompt that includes “slow dolly backward” or “fade to black between shots” reads as longer and more intentional.
+
+LoRA Fine-Tuning
+
+If you're working with a specific visual style repeatedly, fine-tune LTX-2.3 with LoRA adapters on your own footage. This is a developer-level workflow, but it unlocks consistency across a series and brand-specific aesthetics.
+
+Free Text Encoding with Gemma API Node
+
+Use the included Gemma API node in ComfyUI to encode your prompts with better semantic understanding. Just sign up at console.ltx.io and paste your free API key into the node’s api_key field.
+
+This improves adherence to complex instructions and reduces prompt engineering iteration.
+
+GPU Optimization
+
+Monitor your VRAM during generation. If you're hitting limits, lower resolution by 25% or switch to 30fps. The visual difference is minimal; the speed gain is real.
+
+Real-World Use Cases
+Product Demos
+
+A 20-second product unboxing or feature walkthrough. Pair it with voiceover using audio sync. Fast mode is perfect here.
+
+Social Media Content
+
+Instagram Reels, TikTok, LinkedIn posts all favor 15 to 20-second clips. Generate three variations of a concept and A/B test which performs better.
+
+Explainer Segments
+
+Break a longer educational video into 20-second chapters. Each segment focuses on one idea. LTX-2.3 handles batch processing so you generate five segments in under an hour.
+
+Music Visualizers
+
+Sync video to your track and let LTX-2.3 build abstract or narrative visuals around the audio. The synchronized generation ensures beats align.
+
+AI-Assisted Storyboarding
+
+Before shooting a live-action scene, generate 20-second previz to pitch the creative direction to stakeholders. Iterate in minutes instead of weeks.
+
+Troubleshooting & FAQs
+Q: Can I run LTX-2.3 on my RTX 3060 (12GB)?
+
+A: The RTX 3060's 12GB VRAM is below the recommended threshold for the full model. You'll need a quantized variant (GGUF or fp8) to run locally. 4K output is not recommended at this VRAM level.
+
+Q: How much disk space does the model take?
+
+A: Open weights download is 40-50GB. Have that available plus space for your outputs.
+
+Q: What's the compute cost difference between local and API?
+
+A: Running locally eliminates per-second fees. Your marginal cost after the initial GPU investment is nearly zero. Competitors charge per token or per frame. LTX local inference is 1/5 to 1/10 their cost at scale.
+
+Q: Can I fine-tune LTX-2.3 on my own footage?
+
+A: Yes. LoRA adapters are supported. This requires familiarity with training pipelines but is fully doable on consumer hardware.
+
+Q: Does Fast mode compress quality compared to Pro?
+
+A: Fast mode prioritizes speed. Pro mode delivers higher fidelity — sharper detail, truer color, and smoother motion. For final delivery or hero shots, Pro mode is worth the extra render time.
+
+Q: Is LTX-2.3 open source?
+
+A: Open weights on HuggingFace. The architecture and model are available. You run inference on your own infrastructure, and your outputs stay on your machine.
+
+Conclusion
+Twenty seconds is enough time to tell a story, showcase a product, or demonstrate an idea. LTX-2.3 in Fast mode gives you the capability to generate that length of video in minutes, running locally, at a cost that scales to zero after hardware.
+
+Start with a clear prompt. Set Fast mode. Generate. Iterate. The speed of the tool matches the speed of creative work. You're not waiting for render farms or paying per-second fees. You're creating.
+
+Download LTX Desktop, aim at a concept, and generate your first 20-second video today.
+Key Takeaways
+LTX-2 introduces native audio-to-video generation via a dual-stream diffusion transformer architecture that synchronizes video to audio during generation rather than aligning them in post-production.
+The A2VidPipelineTwoStage accepts an audio file plus a text prompt, with synchronization quality controlled primarily by the modality_scale parameter — higher values produce tighter audio-visual sync.
+Available via CLI and Python API, the pipeline supports WAV, MP3, M4A, and OGG inputs and can be combined with image conditioning to anchor visual identity while audio drives motion and timing.
+Creating video that matches audio has traditionally required frame-by-frame manual alignment. Whether you are producing a music visualization, generating visuals for a podcast, or building audio-reactive content for social media, the process of synchronizing video to an audio track demands significant manual effort. The audio exists, the vision exists, but bridging the two means either tedious keyframing or accepting that the video and audio will feel disconnected.
+
+LTX-2 changes this with native audio-to-video generation. As the first DiT-based audio-video foundation model, LTX-2 processes audio and video through a unified architecture rather than treating them as separate tracks to be stitched together after the fact. The A2VidPipelineTwoStage accepts an audio file as input and generates video that is temporally synchronized to that audio from the start.
+
+This tutorial covers how the audio-to-video pipeline works, how to run it from the CLI and Python API, how to tune the guidance parameters that control audio-visual synchronization, and practical strategies for getting the best results across different use cases.
+
+How Audio-to-Video Generation Works in LTX-2
+The A2VidPipelineTwoStage is a two-stage generation pipeline that takes an audio file as its primary conditioning signal. In Stage 1, the pipeline generates video at half the target resolution with audio conditioning. During this stage, the model performs video-only denoising while the audio latents remain frozen, ensuring that the visual generation is driven by the audio signal rather than developing independently. Stage 2 then upsamples the result by 2x and refines the video while keeping the audio fixed, using a distilled LoRA for the refinement pass.
+
+The audio input follows a specific encoding path. The input audio is converted to mel-spectrograms and encoded via the audio VAE into latent space, which serves as the initial audio latent for the diffusion process. The original audio waveform is passed through and returned in the output to preserve fidelity. This means the audio you hear in the final output is your original audio, not a re-synthesis.
+
+The Dual-Stream Architecture
+LTX-2 is built as an asymmetric dual-stream diffusion transformer with 14 billion parameters for video and 5 billion for audio. These two streams jointly process 48 shared transformer blocks with cross-modal attention for synchronization. The audio stream uses 1D temporal RoPE positional encoding while the video stream uses 3D RoPE, and both are decoded through their respective VAEs. The audio VAE produces mel-spectrograms decoded through a HiFi-GAN vocoder to 24 kHz stereo output.
+
+This shared-block architecture is what enables true audio-to-video generation rather than separate generation followed by alignment. The cross-modal attention ensures that the video frames are conditioned on the audio content at every step of the diffusion process.
+
+Running Audio-to-Video from the CLI
+The A2VidPipelineTwoStage is available as a command-line module, making it straightforward to integrate into scripted workflows. Here is the basic command structure:
+
+python -m ltx_pipelines.a2vid_two_stage \
+   --checkpoint-path path/to/ltx-2.3-22b-dev.safetensors \
+   --distilled-lora path/to/distilled_lora.safetensors 0.8 \
+   --spatial-upsampler-path path/to/upsampler.safetensors \
+   --gemma-root path/to/gemma \
+   --audio-path path/to/input_audio.wav \
+   --audio-start-time 0.0 \
+   --audio-max-duration 5.0 \
+   --prompt "A drummer performing on stage under blue spotlights, energetic crowd in the background" \
+   --output-path output_a2v.mp4
+
+The three arguments specific to the audio-to-video pipeline are --audio-path (the input audio file), --audio-start-time (where to begin reading the audio, in seconds), and --audio-max-duration (the maximum duration of audio to use). The pipeline also accepts a text prompt that describes the visual content you want generated alongside the audio.
+
+The pipeline accepts WAV, MP3, M4A, and OGG audio files. Note that PCM-encoded WAV files are not supported; use a compressed codec such as AAC-LC or FLAC.
+
+Prerequisites
+Before running the pipeline, download the required model components from the LTX-2 open-source repository:
+
+• CUDA 13+ is required to run LTX-2
+
+• LTX-2.3 model checkpoint (either ltx-2.3-22b-dev.safetensors for maximum quality or ltx-2.3-22b-distilled.safetensors for faster inference)
+
+• Spatial upscaler (ltx-2.3-spatial-upscaler-x2-1.0.safetensors) for the Stage 2 upsampling pass
+
+• Distilled LoRA (ltx-2.3-22b-distilled-lora-384.safetensors) for the refinement stage
+
+• Gemma 3 text encoder for processing text prompts
+
+The Video VAE requires frame counts that satisfy (F-1) % 8 == 0 (valid counts: 9, 17, 25, 33, 41, 49, 57, 65, 73, 81, 89, 97). When using --audio-max-duration, the pipeline selects a valid frame count automatically.
+
+You can view all available options by running:
+
+python -m ltx_pipelines.a2vid_two_stage --help
+
+Using the Pipeline Programmatically
+For developers building custom audio-to-video workflows or batch processing systems, the A2VidPipelineTwoStage is accessible through the Python API. This gives you full control over guidance parameters, conditioning inputs, and generation settings.
+
+The pipeline accepts the same classifier-free guidance parameters as other LTX-2 pipelines through MultiModalGuiderParams. The key difference for audio-to-video is that you configure guidance independently for both the video and audio modalities:
+
+from ltx_core.components.guiders import MultiModalGuiderParams
+
+# Video guider: moderate CFG, STG enabled, modality isolation
+video_guider_params = MultiModalGuiderParams(
+   cfg_scale=3.0,
+   stg_scale=1.0,
+   rescale_scale=0.7,
+   modality_scale=3.0,
+   stg_blocks=[29],
+)
+
+# Audio guider: higher CFG for stronger prompt adherence
+audio_guider_params = MultiModalGuiderParams(
+   cfg_scale=7.0,
+   stg_scale=1.0,
+   rescale_scale=0.7,
+   modality_scale=3.0,
+   stg_blocks=[29],
+)
+
+Combining Audio with Image Conditioning
+The A2VidPipelineTwoStage supports image conditioning alongside audio input. You can provide an image at a specific frame to anchor the visual generation while the audio drives the temporal dynamics. This is particularly useful when you have a reference frame (such as a character portrait or scene establishing shot) and want the model to animate it in sync with the audio.
+
+The pipeline supports image conditioning at specific frames to anchor the visual identity. The audio conditioning and image conditioning work together, with the image anchoring the visual identity and the audio driving the motion and timing.
+
+Tuning Audio-Visual Synchronization
+The quality of audio-visual sync in the generated video is primarily controlled by three guidance parameters. Understanding how each one works gives you precise control over the relationship between the audio input and the visual output.
+
+The modality_scale Parameter
+This is the most important parameter for audio-to-video generation. modality_scale steers the model away from unsynced video and audio results, improving audio-visual coherence. When generating video with audio, set modality_scale greater than 1.0 (a value of 3.0 is a good starting point) to improve audio-visual sync. Setting it to 1.0 disables modality guidance entirely, which means the model will not actively enforce synchronization between the two streams.
+
+Higher values produce tighter sync but may reduce visual diversity. Lower values give the model more creative freedom in the visual output but risk the video drifting from the audio's rhythm and dynamics.
+
+Balancing cfg_scale for Audio vs Video
+cfg_scale controls classifier-free guidance, which determines how strongly the output adheres to the text prompt. Typical values range from 2.0 to 5.0. For audio-to-video, you set this independently for the video and audio guiders. A higher cfg_scale on the audio guider (for example, 7.0) ensures the audio generation adheres closely to the prompt, while a moderate value on the video guider (for example, 3.0) provides a balance between prompt adherence and natural motion.
+
+Using stg_scale for Temporal Coherence
+stg_scale controls spatio-temporal guidance, which improves temporal coherence by perturbing specific transformer blocks (set via stg_blocks, typically [29] for the last block) and steering generation away from the perturbed prediction. Typical values range from 0.5 to 1.5. For audio-driven content where visual consistency between frames matters, keeping stg_scale at 1.0 or above helps prevent visual drift across the generated sequence.
+
+The rescale_scale parameter (typical values: 0.5 to 0.7) complements these by rescaling the guided prediction to match the variance of the conditional prediction, which helps prevent over-saturation in the generated frames.
+
+Practical Use Cases
+Audio-to-video generation fits naturally into several production workflows. For music visualization, feed the pipeline an audio clip and describe the visual aesthetic you want. The model generates video where motion and lighting respond to the audio content. Write prompts that describe mood and visual style rather than literal interpretations of the music.
+
+For social media content, use the --audio-max-duration parameter to select a 5 to 10 second segment of your audio and generate pre-synchronized video clips. This eliminates the post-production step of manually aligning video cuts to audio beats. For spoken-word content like podcasts, combine audio conditioning with image conditioning to maintain a consistent visual identity while the motion and scene details are driven by the audio dynamics.
+
+Tips for Best Results
+Write text prompts that complement the audio. A mismatch between prompt tone and audio character will produce results where the model struggles to reconcile the two conditioning signals. Use --audio-start-time and --audio-max-duration to select audio segments with clear rhythmic structure or dynamic variation.
+
+When experimenting, use the distilled model for faster feedback. The distilled pipeline runs with 8 predefined sigmas and provides quick results. Switch to the dev model for the final render. For lower GPU memory, use the --quantization fp8-cast flag with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.
+
+Getting Started
+The A2VidPipelineTwoStage is available in the LTX-2 open-source repository alongside all other pipelines. If you have already set up LTX-2 for text-to-video or image-to-video generation, you have the same model components needed for audio-to-video. Point the pipeline at your audio file, write a prompt that describes the visual content you want, configure the modality guidance for tight audio-visual sync, and start generating.
+
+For developers looking to improve output quality, the artifact reduction guide covers complementary techniques for reducing visual artifacts that apply to audio-to-video generation as well.
+Key Takeaways
+LTX-2.3 processes prompts through Gemma 3 across both video and audio generation simultaneously, meaning specific, structured descriptions get prioritized while vague language gets diluted — write like a cinematographer, not a poet.
+The most effective prompt structure is: main action first, precise motion details second, character and environment third, explicit camera and lighting last — kept under 200 words with one main action per 2–3 seconds of video.
+Prompt text and guidance parameters work together: cfg_scale controls how strongly the model follows your description, stg_scale controls temporal coherence, and image conditioning or camera LoRAs provide structural anchoring when prompts alone aren't enough.
+You write a detailed prompt, hit generate, and the output ignores half of what you asked for. The camera moves when you wanted it static. The character changes appearance mid-clip. The lighting shifts from warm to cold for no reason.
+
+Prompt adherence is the gap between what you describe and what the model actually produces. In text to video prompts, that gap is wider than in image generation because the model has to maintain consistency across dozens of frames while interpreting motion, timing, and spatial relationships from text alone.
+
+LTX-2.3 processes prompts through Gemma 3, a multilingual text encoder with multi-layer feature aggregation and learnable registers (thinking tokens) that produce separate embeddings for video and audio conditioning. Understanding how this pipeline works, and writing prompts that align with it, is the difference between results that land and results that drift.
+
+How LTX-2.3 Reads Your Prompt
+LTX-2.3 is a DiT-based audio-video foundation model with 14 billion parameters for video and 5 billion for audio, processing 48 shared transformer blocks with cross-modal attention. The text encoder converts your prompt into embeddings that guide both modalities simultaneously.
+
+This means every word in your prompt competes for attention across both the visual and audio generation paths. Vague descriptions get diluted. Specific, structured descriptions get prioritized because the model can map them cleanly to its internal representation.
+
+The practical takeaway: write like a cinematographer describing a shot list, not like a poet describing a feeling.
+
+The Prompt Structure That Works
+The official LTX-2.3 Prompt Guide recommends building prompts using a specific structure. Based on the documentation, here is what works best:
+
+Start With the Main Action
+Open with a single sentence describing the primary action. This anchors the model’s generation around your core intent before anything else competes for attention.
+
+Weak: “A beautiful scene with a person walking through a forest with birds and sunlight.”
+
+Strong: “A woman in a red jacket walks steadily along a narrow dirt trail through dense pine trees.”
+
+The strong version gives the model one clear subject, one clear action, and a specific environment. The weak version asks the model to juggle multiple elements without hierarchy.
+
+Add Specific Movement and Gesture Details
+After establishing the main action, layer in precise motion descriptions. AI video generation prompts work best when movements are literal and chronological rather than abstract.
+
+Instead of “she moves gracefully,” write “she shifts her weight to her left foot and turns her head slowly toward the camera.” The model can parse physical mechanics. It struggles with subjective qualities.
+
+Describe Appearances and Environment
+Character descriptions should be concrete: hair color, clothing, posture, distinguishing features. Background details should place the subject in a specific environment with enough detail to anchor the scene but not so much that the model splits focus.
+
+“A man in his 30s with short dark hair, wearing a gray crew-neck sweater, sits at a wooden desk in a dimly lit home office with bookshelves behind him.”
+
+Specify Camera and Lighting
+Camera direction is one of the most impactful elements for prompt adherence. LTX-2.3 supports camera motion LoRAs for movements like dolly in, dolly out, dolly left, dolly right, jib up, jib down, and static shots. When using camera LoRAs, explicitly describe the intended movement in your prompt.
+
+For lighting, be specific: “warm golden-hour sunlight from the left” is more useful than “nice lighting.”
+
+Keep It Under 200 Words
+The documentation recommends keeping prompts within 200 words. Longer prompts tend to dilute the model’s attention, causing it to lose track of earlier instructions by the time it processes later ones. This is especially true for motion-heavy scenes where temporal consistency already taxes the generation pipeline.
+
+Techniques That Improve Prompt Accuracy
+Write Chronologically
+Describe actions in the order they should happen. The model processes your prompt linearly and maps it to the temporal dimension of the video. If you describe the ending before the beginning, the output may scramble the sequence.
+
+“The camera holds on a close-up of a coffee cup on a wooden table. Steam rises slowly. A hand enters from the right and wraps around the cup. The hand lifts it out of frame.”
+
+Each sentence maps to a temporal beat. The model can follow this because the structure mirrors the generation flow.
+
+Be Literal, Not Metaphorical
+Text to video prompts should describe what the camera would physically see, not what the scene means thematically. “A tense confrontation” gives the model nothing to work with. “Two men stand three feet apart, both leaning forward with clenched fists at their sides” gives it specific spatial relationships and body language.
+
+Use the Automatic Prompt Enhancement Feature
+LTX-2.3 pipelines support automatic prompt enhancement via an enhance_prompt parameter. This passes your prompt through an enhancement step that refines the input for better model adherence. It is useful when you want to explore variations quickly, as the enhancement step may produce different refinements depending on the generation seed.
+
+For maximum creative control, bypass the enhancer and write raw prompts directly using the structure above.
+
+Match Prompt Complexity to Video Length
+Shorter clips need simpler prompts. A 2-second clip (roughly 49 frames at 25fps, satisfying the frame count constraint where (F-1) % 8 == 0) should describe one action with one camera angle. Longer clips can handle more scene elements, but each new element you add dilutes attention slightly.
+
+A good rule: one main action per 2-3 seconds of video. If your prompt describes five distinct actions, the output will likely compress or skip some of them.
+
+Common Prompt Mistakes and How to Fix Them
+Overloading With Too Many Actions
+“A man walks into a room, sits down, opens a laptop, starts typing, then looks up and smiles at someone off-camera” packs five distinct actions into one prompt. The model will likely compress the middle actions or skip them entirely.
+
+Fix: Focus on one or two key actions per generation. Use the retake pipeline to regenerate specific segments if you need a longer, multi-action sequence.
+
+Vague or Abstract Descriptions
+“An emotional scene in a beautiful setting” gives the model almost no actionable information. Every word in your prompt should map to something the model can render: a color, a position, a movement, a material, a light source.
+
+Ignoring Camera Direction
+If you do not specify camera behavior, the model defaults to whatever it generates. This often means unnecessary camera drift or random angle changes that break the coherence of your scene. Always specify: static, slow pan, tracking shot, close-up, wide shot.
+
+Conflicting Instructions
+“A person running quickly through a field in slow motion” sends contradictory signals. The model has to choose between “running quickly” (fast motion) and “slow motion” (temporal effect). If you want slow-motion capture of fast action, describe the visual result: “A person mid-stride, suspended in slow motion, each step drawn out across seconds.”
+
+Guidance Parameters: The Technical Controls for Prompt Adherence
+Prompt adherence in LTX-2.3 is controlled by both the prompt text and the guidance parameters in MultiModalGuiderParams. A well-written prompt with suboptimal guidance parameters will still produce poor adherence. Understanding these controls is essential for getting the most out of your prompts.
+
+cfg_scale (Prompt Adherence Strength)
+cfg_scale is the direct numerical control for how strongly the model follows your prompt. Higher values produce output that adheres more closely to your description; lower values give the model more creative latitude. Typical range: 2.0–5.0 for video, 7.0 for audio. The documented example configuration sets cfg_scale=3.0 for video and cfg_scale=7.0 for audio — the audio channel uses a higher value because it needs to follow timing and content cues more precisely.
+
+If your output feels like it is ignoring parts of your prompt, increasing cfg_scale is often the first thing to try. If the output looks over-constrained or unnatural, reducing it gives the model more flexibility.
+
+stg_scale (Temporal Coherence)
+stg_scale controls Spatio-Temporal Guidance, which influences temporal coherence across frames. Higher values improve frame-to-frame consistency; lower values allow more frame-level variation. Typical range: 0.5–1.5. This parameter is directly relevant to the camera drift and character consistency issues described in prompting guides: if a character’s appearance drifts between frames despite a detailed prompt, stg_scale is the lever to adjust.
+
+rescale_scale (Saturation Control)
+rescale_scale prevents over-saturation at high CFG values. When you push cfg_scale high for stronger prompt adherence, colors and contrast can become overly intense. rescale_scale (typical value: 0.7) counteracts this, maintaining natural-looking output even at high guidance strengths.
+
+For full parameter reference and advanced guidance configurations, see the ltx-pipelines documentation.
+
+Advanced Tips for Power Users
+Using Image Conditioning for Better Adherence
+When prompt-only generation does not achieve the visual consistency you need, use the image-to-video pipeline. Providing a reference image as the first frame anchors the model’s generation to a specific visual starting point, dramatically improving consistency for character appearance, environment, and lighting.
+
+The TI2VidTwoStagesPipeline supports image conditioning, where the image latent replaces the latent at a specific frame with the encoded image for strong control over that frame.
+
+Combining LoRAs With Prompts
+LTX-2.3 supports several pre-trained LoRA adapters that complement your prompts. Camera control LoRAs (dolly in, dolly out, dolly left, dolly right, jib up, jib down, static) give you precise motion control that prompts alone cannot reliably achieve. IC-LoRA adapters like Union Control, Motion Track Control, Pose Control, and Detailer enable video-to-video transformations with reference-driven generation.
+
+When using camera LoRAs, always describe the camera movement in your prompt text as well. The LoRA handles the mechanical execution; the prompt provides the model with semantic context about what the movement should look like.
+
+Using Dev vs. Distilled Models for Different Prompt Styles
+LTX-2.3 offers two complementary model paths. The Dev model (ltx-2.3-22b-dev.safetensors) is the full-fidelity pipeline supporting multi-stage sampling, multimodal guidance (CFG, STG, modality CFG), and IC-LoRA workflows. It prioritizes control and stability.
+
+The Distilled model (ltx-2.3-22b-distilled.safetensors) uses 8 predefined sigmas for fastest inference. It is ideal for rapid prompt iteration when you are still experimenting with wording and structure.
+
+A practical workflow: iterate on prompt wording with Distilled (fast feedback loops), then switch to Dev for the final render once your prompt is dialed in. Keep the random seed fixed to isolate prompt changes from generation variance.
+
+Putting It All Together
+Better prompt adherence is not about writing longer prompts. It is about writing prompts that align with how LTX-2.3 processes information: one clear action, described chronologically, with specific visual details, explicit camera direction, and no conflicting instructions. And once your prompt is well-crafted, use the guidance parameters to tune how strongly the model responds to it.
+
+Start with the prompting guide for foundational techniques. Experiment with the Distilled model for fast iteration. Use image conditioning when visual consistency matters. Layer in LoRAs for precise camera and motion control.
+
+The gap between what you describe and what you get shrinks every time you make your prompts more specific. Try it in the LTX-2.3 playground.
+
+Key Takeaways
+LTX-2 can run on consumer GPUs, but advanced workflows—especially IC-LoRA and multi-stage sampling—are VRAM-intensive. Most crashes and out-of-memory (OOM) errors stem from running too many controls simultaneously or scaling resolution and clip length too aggressively.
+
+Key strategies:
+
+Start with simple configurations and enable one IC-LoRA group at a time
+Use Distilled for testing and iteration
+Scale resolution and clip length gradually after achieving stability
+Understand your VRAM tier's realistic capabilities
+Quick fix: If you're experiencing OOM errors, reduce resolution and clip length first—these have the biggest impact on memory usage.
+
+AI video generation with LTX-2 pushes GPU memory significantly harder than image models or basic video pipelines. Features like multi-stage sampling, reference video preprocessing, and motion-locking controls all contribute to VRAM consumption.
+
+For developers running LTX-2 on consumer GPUs, this often manifests as sudden crashes, system freezes, or out-of-memory errors. The good news: most of these issues are configuration problems, not software bugs.
+
+This guide explains what consumes VRAM in LTX-2, what to expect at different hardware tiers, which settings matter most, and how to troubleshoot common OOM failures.
+
+What Actually Uses VRAM in LTX-2
+Before optimizing memory usage, you need to understand where VRAM goes.
+
+Primary Memory Drivers
+LTX-2 VRAM usage scales with:
+
+Video resolution – Higher resolutions exponentially increase memory requirements
+
+Clip length (frame count) – Each additional frame adds to memory load
+
+Active control mechanisms – IC-LoRA groups, preprocessors, guidance nodes
+
+Sampling stages – Multi-stage pipelines require holding multiple representations in memory
+
+Unlike image generation, video workflows must maintain temporal information across many frames simultaneously, which multiplies memory usage quickly.
+
+Why IC-LoRA Is Especially Memory-Intensive
+IC-LoRA workflows represent the most demanding configurations in LTX-2.
+
+Memory requirements include:
+
+Preprocessing the entire reference video – Full video must be loaded and processed
+Extracting structural data – Pose skeletons, depth maps, or edge detection across all frames
+Maintaining guidance during generation – Control data must persist throughout sampling
+Critical optimization: LTX-2 explicitly recommends running only one IC-LoRA group at a time. Leaving multiple groups active—even if unused—can exhaust VRAM and cause crashes.
+
+VRAM Tiers: What to Expect on Consumer GPUs
+VRAM Tier	Model Variant	Capabilities	Limitations	Best Use Cases
+Under 16GB	Not officially supported	Community workarounds may exist; not guaranteed to function	Below documented minimum — expect instability, OOM errors, and unsupported configurations	Not recommended. Consider cloud GPU access instead
+16–24GB	Quantized only (FP8 or GGUF)	Reduced-precision inference, basic image-to-video workflows, limited IC-LoRA use	Quantized variants only — not the full bf16 model. Quality and compatibility tradeoffs apply	Experimentation and iterative development on quantized path
+32GB (Minimum for full model)	Full bf16 model	Standard workflows, IC-LoRA (Canny, Depth, Pose), multi-stage sampling, longer clips	May require optimization for extended clips or 4K output	Production workflows, advanced motion control, final renders
+40GB+ (A100 / H100 Recommended)	Full bf16 model	Full Dev pipeline, complex IC-LoRA workflows, extended clips, 4K upsampling, minimal optimization needed	Hardware cost	Professional production, client deliverables, complex multi-stage projects
+Important note: These are realistic expectations, not guarantees. Actual limits depend on resolution, clip length, and workflow complexity.
+
+Settings That Have the Biggest Impact on VRAM
+1. Disable Unused IC-LoRA Groups
+The single most important memory optimization in LTX-2.
+
+Only one IC-LoRA group should be active at a time:
+
+Enable Canny OR Depth OR Pose
+Do not leave multiple groups active simultaneously
+Unused groups consume VRAM even when not generating output
+How to disable:
+
+Mute unused IC-LoRA subgraphs in ComfyUI
+Disconnect unused preprocessor nodes
+Remove LoRA loaders for unused control types
+Learn more about IC-LoRA modes in the IC-LoRA Tutorial.
+
+2. Reduce Resolution and Clip Length First
+When you encounter OOM errors, adjust these parameters before anything else:
+
+Resolution impact:
+
+720p → 1080p: ~2.25× memory increase
+1080p → 4K: ~4× memory increase
+Clip length impact:
+
+60 frames → 121 frames: ~2× memory increase
+121 frames → 241 frames: ~2× memory increase
+Optimization strategy:
+
+Start at 720p or lower for testing
+Use 60-90 frames for initial experiments
+Scale up resolution only after workflow stability
+Increase clip length incrementally (60 → 90 → 121 → 180)
+3. Choose Image-to-Video for More Predictable Memory Usage
+I2V workflows tend to be more stable than T2V, especially when the first frame aligns well with the reference video.
+
+Why I2V is more predictable:
+
+Starting image provides structural anchor
+Reduces exploration space for the model
+Often requires fewer sampling steps
+More consistent memory usage across generations
+T2V memory considerations:
+
+Must generate all content from scratch
+Higher variance in memory usage
+More sensitive to prompt complexity
+May require additional iterations
+Poor first-frame alignment in I2V can cause artifacts and waste memory on failed generations. Use ControlNet or similar tools to generate aligned starting frames.
+
+For detailed guidance on both workflows, see the LTX-2 Image-to-Video & Text-to-Video Workflow Guide.
+
+Common LTX-2 OOM Errors and How to Fix Them
+Error Type	Symptoms	Solutions
+OOM During IC-LoRA Preprocessing	Crash before generation starts, failure during reference video processing, error during pose or depth extraction	Enable only one IC-LoRA group, shorten reference video length, reduce resolution, test with Distilled first, disable unused preprocessors
+OOM During Sampling	Crash mid-generation, failure during first or second sampling stage, freeze during latent processing	Lower output resolution, reduce clip length (frames), disable second upsampling stage temporarily, switch from Dev to Distilled
+OOM During Upscaling	Generation succeeds but crashes during refinement, failure at second stage, memory spike during final render	Skip upscaling stage for testing, reduce final resolution target, use tile decoding, disable unused upsampling models
+Sudden Freeze or Hard Crash	System becomes unresponsive, no error message, GPU driver crash, requires hard reset	Indicates VRAM exhaustion — simplify workflow immediately, reduce all memory-intensive parameters, restart with minimal configuration
+General debugging principle: If the system freezes without a clear error message, assume VRAM exhaustion and simplify the workflow immediately.
+
+OOM Troubleshooting Checklist
+Before posting bug reports or seeking help, run through this checklist:
+
+Memory Optimization Checklist
+IC-LoRA Configuration:
+
+Only one IC-LoRA group enabled (Canny OR Depth OR Pose)
+Unused IC-LoRA groups muted or disabled
+Preprocessor nodes disconnected when not in use
+Resolution and Length:
+
+Start with 720p or lower for testing
+Use short clips (60-90 frames) initially
+Scale up gradually only after achieving stability
+Model Selection:
+
+Test with Distilled before trying Dev
+Confirm Distilled works before debugging Dev issues
+Use Dev only for final renders after workflow validation
+Workflow Complexity:
+
+Mute unused workflow nodes and components
+Disable second upsampling stage during testing
+Add complexity incrementally, not all at once
+System Configuration:
+
+Close other GPU-intensive applications
+Check available VRAM before generation
+Monitor memory usage during generation
+If the workflow runs successfully after this checklist, the issue was hardware limits, not a broken setup.
+
+Understanding "Dev Crashes but Distilled Works"
+This is expected behavior, not a bug.
+
+A common point of confusion: LTX-2 Distilled runs successfully while LTX-2 Dev crashes with OOM errors on the same hardware.
+
+Why This Happens
+Aspect	Distilled	Dev
+Pipeline Stages	Single-stage or simplified multi-stage	Full multi-stage with progressive refinement
+Sampling Steps	8 steps (default)	20–50 steps first stage, additional steps second stage
+Memory Footprint	Lower – compressed inference path	Higher – maintains multiple representations
+IC-LoRA Support	Basic motion control	Full reference injection and guidance
+Design Goal	Speed and accessibility	Control, stability, and production quality
+What this means:
+
+If Distilled works but Dev OOMs, your hardware supports lighter inference but not the full Dev pipeline at current settings.
+
+Solution: This is not something to "fix"—it's a hardware capability boundary. Either:
+
+Use Distilled for your workflow
+Reduce resolution/length in Dev
+Upgrade GPU for Dev workflows
+For a detailed comparison of Dev and Distilled models, see the LTX-2 Dev vs Distilled Guide.
+
+A Practical Workflow for Consumer GPUs
+Follow this incremental approach to maximize success on limited hardware:
+
+Phase 1: Baseline Validation (Distilled, Minimal Settings)
+Goal: Confirm your hardware can run LTX-2 at all
+
+Configuration:
+
+Model: Distilled
+Resolution: 512×512 or 720p
+Frames: 60
+IC-LoRA: Disabled
+Upscaling: Disabled
+Success criteria: Generate a complete video without OOM errors
+
+Phase 2: Add One Control (IC-LoRA)
+Goal: Test motion control capability
+
+Configuration:
+
+Enable one IC-LoRA group (start with Canny or Depth, not Pose)
+Keep resolution and frame count from Phase 1
+Validate motion transfer works
+Success criteria: IC-LoRA guidance produces expected motion
+
+Phase 3: Scale Resolution
+Goal: Reach target resolution incrementally
+
+Configuration:
+
+Increase resolution in steps: 720p → 900p → 1080p
+Keep frame count constant
+Test after each resolution increase
+Success criteria: Generate at target resolution without OOM
+
+Phase 4: Scale Clip Length
+Goal: Extend video duration
+
+Configuration:
+
+Increase frames in steps: 60 → 90 → 121 → 180
+Keep resolution from Phase 3
+Test after each length increase
+Success criteria: Generate at target length without OOM
+
+Phase 5: Switch to Dev (Optional)
+Goal: Achieve production quality
+
+Configuration:
+
+Switch from Distilled to Dev
+Start with Phase 3 settings (not Phase 4)
+Scale up gradually
+Success criteria: Dev pipeline completes without OOM
+
+This incremental approach:
+
+Prevents wasted compute on failed generations
+Makes debugging significantly easier
+Clearly identifies hardware limitations
+Builds working configurations systematically
+Additional Memory-Saving Techniques
+Use Tile Decoding
+Tile decoding processes video in smaller chunks, reducing peak VRAM during final decode.
+
+When to use:
+
+At VRAM limits during final rendering
+When upscaling to higher resolutions
+After successful generation but OOM on decode
+How to enable:
+
+Already built into LTX-2 pipeline
+Automatic in most ComfyUI workflows
+Verify tile decode nodes are active
+Preview at Low Resolution
+Generate low-resolution previews to validate motion before expensive upscaling.
+
+Strategy:
+
+Fix random seed for reproducibility
+Generate at 512×512 or 720p
+Evaluate motion, composition, audio sync
+Only upscale after approval
+Memory savings: 50-75% during iteration phase
+
+Batch Processing Considerations
+Avoid batch generation on consumer GPUs:
+
+Process videos one at a time
+Clear VRAM between generations
+Restart ComfyUI if memory accumulates
+When to Consider Hardware Upgrades
+Signs You've Hit True Hardware Limits
+You've optimized settings but still can't achieve your goals:
+
+Followed all optimization steps
+Using Distilled successfully
+Reduced resolution to minimum acceptable
+Shortened clips to minimum acceptable
+Still experiencing OOM errors
+At this point, your workflow requirements exceed hardware capabilities.
+
+Upgrade Path Recommendations
+Current VRAM	Recommended Upgrade	Capability Gain
+8GB	12GB (RTX 4070) or 16GB (RTX 4060 Ti 16GB)	Enables IC-LoRA workflows, moderate resolutions, medium clips
+12GB	16GB (RTX 4060 Ti 16GB) or 24GB (RTX 4090)	Full Dev pipeline, all IC-LoRA modes, longer clips
+16GB	24GB (RTX 4090) or professional GPUs	Complex workflows, 4K outputs, minimal optimization needed
+Conclusion
+The LTX community has developed additional optimization techniques beyond what is covered here, visit the LTX Discord (discord.gg/ltxplatform) as the best source for community-maintained tips and configuration advice.
+
+LTX-2 is powerful AI video technology, but that power comes with real hardware demands. Most OOM issues aren't bugs—they signal that your workflow needs simplification or more gradual scaling.
+
+With proper configuration and realistic expectations, LTX-2 can run effectively on consumer GPUs. Understanding where memory goes, choosing appropriate model variants, and building complexity step by step rather than all at once are essential to success on limited hardware.
+
+LTX-2 is our latest step: a next-generation open-source AI model that combines synchronized audio and video generation, 4K fidelity, and real-time performance. 
+
+Most importantly, it’s open source, so you can explore the architecture, fine-tune it for your own workflows, and help push creative AI forward.
+
+What’s New in LTX-2
+LTX-2 represents a major leap forward from our previous model, LTXV 0.9.8. Here’s what’s new:
+
+Audio + Video, Together: Visuals and sound are generated in one coherent process, with motion, dialogue, ambience, and music flowing simultaneously.
+4K Fidelity: The Ultra flow delivers native 4K resolution at 50 fps with synchronized audio.
+Longer Generations: LTX-2 supports longer, continuous clips with synchronized audio up to 10 seconds.
+Low Cost & Efficiency: Up to 50% lower compute cost than competing models, powered by a multi-GPU inference stack.
+Consumer Hardware, Professional Output: Runs efficiently on high-end consumer-grade GPUs, democratizing high-quality video generation.
+Creative Control: Multi-keyframe conditioning, 3D camera logic, and LoRA fine-tuning deliver frame-level precision and style consistency.
+LTX-2 combines every core capability of modern video generation into one model: synchronized audio and video, 4K fidelity, multiple performance modes, production-ready outputs, and open access. For developers, this means faster iteration, greater flexibility, and lower barriers to entry.
+
+More Choices for Developers
+The LTX-2 API offers a choice of modes, giving developers flexibility to balance speed and fidelity depending on the need: 
+
+Fast. Extreme speed for live previews, mobile workflows, and high-throughput ideation. 
+Pro. Balanced performance with strong fidelity and fast turnaround. Ideal for creators, marketing teams, and daily production work.
+Ultra (Coming soon). Maximum fidelity for cinematic use cases, delivering up to 4K at 50 fps with synchronized audio for professional production and VFX.
+Key Technical Capabilities
+Beyond these features, LTX-2 introduces a new technical foundation for generative AI. Here’s how it achieves production-grade performance:
+
+Architecture & Inference
+Built on a hybrid diffusion–transformer architecture optimized for speed, control, and efficiency.
+Uses a multi-GPU inference stack to deliver generation faster than playback while maintaining fidelity and cost-effectiveness.
+
+Resolution & Rendering
+Supports 16:9 ratio, native QHD and 4K rendering, with sharp textures and smooth motion.
+Multi-scale rendering enables fast low-res previews that scale seamlessly to full-quality cinematic output.
+
+Control & Precision
+Multi-keyframe conditioning and 3D camera logic for scene-level control.
+Frame-level precision ensures coherence across long sequences.
+LoRA adapters allow fine-tuning for brand style or IP consistency.
+
+Multimodality & Sync
+Accepts text, image, video, and audio inputs, plus depth maps and reference footage for guided conditioning.
+Generates audio and video together in a single pass, aligning motion, dialogue, and music for cohesive storytelling.
+
+Pipeline Integration
+Integrates directly with editing suites, VFX stacks, game engines, and leading AI platforms such as Fal, Replicate, RunDiffusion, and ComfyUI.  
+A new API Playground lets teams and partners test native 4K generation with synchronized audio before full API integration.
+
+LTX-2 as a Platform
+What sets LTX-2 apart isn’t only what it can do today, but how it’s built for tomorrow.
+
+Open Source: Model weights, code, and benchmarks will be released to the open community in late November 2025, enabling research, customization, and innovation.
+Ecosystem-Ready: APIs, SDKs, and integrations designed for seamless creative workflows.
+Community-First: Built for experimentation, extension, and collaboration.
+As with our previous models, LTX-2’s open release ensures it is not just another tool, but a foundation for a full creative AI ecosystem.
+
+Availability
+API access can be requested through the LTX-2 website and is being rolled out gradually to early partners and teams, with integrations available through Fal, Replicate, ComfyUI and more. Full model weights and tooling will be released to the open-source community on GitHub in January 2026, enabling developers, researchers, and studios to experiment, fine-tune, and build freely.
+
+Getting Involved
+We’re just getting started and we want you to be a part of the journey. Join the conversation on our Discord to connect with other developers, share feedback, and collaborate on projects.
+
+Be part of the community shaping the next chapter of creative AI. LTX-2 is the production-ready AI engine that finally keeps up with your imagination, and it’s open for everyone to build on. We can’t wait to see what you’ll create with it.
+
+Key Takeaways
+LTX-2.3 Fast delivers up to 20-second clips at 2x the inference speed and 1/10 the compute cost — built for iteration, batch generation, and short-form content where throughput matters.
+Pro caps at 10 seconds but prioritizes fidelity — sharper detail, truer color, smoother motion — for hero shots, client deliverables, and anything where visual polish is the actual product.
+The practical workflow uses both: generate Fast variations to find the right direction, then re-render the winning concept in Pro for final output.
+Note: This guide covers the LTXAPI model variants. If you’re using the open source model locally, see the https://docs.ltx.io for guidance on the distilled vs full model distinction.”
+
+When you’re generating videos with LTX-2.3, you face a choice that matters: speed or quality. Not because the model can’t do both, but because your workflow dictates which one matters most for each project.
+
+LTX-2.3 Fast gets you a 20-second video in under a minute of compute time. LTX-2.3 Pro gives you 10 seconds of production-polish material.
+
+That’s not a trade-off between broken or working—it’s a choice about when you need results and how much polish they need.
+
+This guide cuts through the hype and shows you exactly when to reach for each one.
+
+Quick Comparison Table
+Feature	Fast	Pro
+Duration	20 seconds	10 seconds
+Speed / Quality	2x faster	Higher fidelity
+Best For	Ideation, batch work, speed-critical workflows	Hero content, final deliverables
+Local Inference	Yes (LTX Desktop)	Yes (LTX Desktop)
+Fine-tuning	LoRA supported	LoRA supported
+LTX-2.3 Fast: The Speed-First Choice
+Fast is built for the moment when you need to iterate. You’re testing five variations of a concept. You’re generating background footage for a longer edit. You’re feeding a pipeline that demands throughput.
+
+Why Fast Works
+At 20 seconds per clip, Fast handles the bulk of video generation workflows. Most compelling moments don’t need more. And at faster inference, you’re cutting compute time dramatically—which means lower cloud costs and faster local processing if you run LTX Desktop.
+
+The new VAE architecture in LTX-2.3 means Fast preserves detail better than older models. You’re not sacrificing sharpness for speed the way you might with other video generators.
+
+Specifications
+Duration: Up to 20 seconds at 4K resolution, up to 50fps (at 1080p/1440p); 4K supports 24/25fps
+Speed: 2x faster inference than Pro
+Compute Cost: 1/10 of the baseline, making batch operations economical
+Resolution: 4K capable
+Local Inference: Run free on your GPU via LTX Desktop
+When to Use Fast
+You’re generating multiple takes and need to evaluate quickly
+You’re creating short-form content (clips, TikToks, Reels)
+You’re generating background elements or supplementary footage
+You’re prototyping ideas before committing to final renders
+Cost per output matters (you’re batch generating or funding from a fixed budget)
+You’re running locally on consumer-grade hardware and need reasonable render times
+Local Inference: LTX Desktop
+Fast is practical to run locally via LTX Desktop—no cloud dependency, zero marginal cost per generation after initial setup. That changes the calculus for iterative work. You can spin up dozens of variations without watching your bill climb.
+
+LTX-2.3 Pro: The Quality-First Choice
+Pro exists for the moment when one clip is all you get, or when the clip needs to be unmistakably polished.
+
+Why Pro Matters
+At 10 seconds, Pro is focused. You’re not filling time—you’re crafting a hero moment. The higher fidelity means finer detail in motion, smoother transitions, and the kind of visual polish that signals production intent rather than quick generation.
+
+The reduced oversaturation in LTX-2.3’s new VAE means colors stay true and details stay crisp. For product demos, hero shots, or portfolio-grade content, that difference is noticeable.
+
+Specifications
+Duration: Up to 10 seconds at 4K resolution, up to 50fps (at 1080p/1440p); 4K supports 24/25fps
+Speed: Optimized for higher fidelity output
+Compute Cost: 1/5 of baseline (still efficient, but more resource-intensive than Fast)
+Resolution: 4K capable
+Local Inference: Run on your GPU via LTX Desktop
+When to Use Pro
+Generating hero content or signature shots
+Creating deliverables for clients or public-facing campaigns
+You have the time to spend 10 seconds well rather than rush 20
+Detail and color accuracy matter (product showcases, character work)
+You’re building portfolio material or final edits
+Your workflow allows time for one high-quality take over multiple quick ones
+Direct Comparison: Speed, Quality, Cost
+Inference Speed
+Fast delivers 2x faster inference. If you’re running on a consumer GPU locally, that’s the difference between a 30-second render and a 60-second render. On cloud infrastructure, that translates directly to lower compute bills.
+
+Pro optimizes for fidelity instead. You’re trading inference speed for visual clarity and smoother motion.
+
+Video Quality
+Both are production-ready. The difference isn’t Fast being “low quality”—it’s Pro being more precise. Fine details stay sharper. Colors stay truer. Motion feels less compressed.
+
+For most content, Fast is entirely sufficient. For anything where the visual polish is the deliverable itself (not the script, the concept, the product), Pro earns its place.
+
+Compute Cost
+Fast costs 1/10 of the baseline compute. Pro costs 1/5. That 2x difference compounds fast when you’re generating 50 clips instead of one.
+
+If you’re building a tool or service that generates video at scale, Fast’s cost structure changes what’s economically viable.
+
+Feature Parity
+Both tiers support the same generation tools:-
+
+‍Multimodal Guider: Independent text and cross-modal control (same on both)-
+
+‍LoRA Fine-tuning: Customize output for your style or domain-
+
+‍ComfyUI Integration: Plug into existing creative workflows-
+
+‍Synchronized Audio-Video: Aligned speech and motion- synchronized audio-video is available on both tiers in the open source model, but in the API, the audio-to-video endpoint requires Pro.
+
+‍Local Inference: LTX Desktop works with both
+
+You’re not locked into a tier for capabilities. You’re choosing speed and cost (Fast) or fidelity (Pro).
+
+Decision Framework: How to Choose
+Use Fast If…
+You’re iterating or A/B testing multiple concepts
+You’re generating short clips (under 15 seconds is your natural scope)
+You need cost efficiency for batch operations
+You’re running locally and prefer faster render times
+Speed to feedback matters more than pixel-perfect polish
+Use Pro If…
+You’re creating one hero shot or signature moment
+Visual detail and color accuracy are central to your deliverable
+You’re building marketing or portfolio material
+The 10-second format matches your creative vision
+You’re willing to spend compute on visual precision
+Hybrid Approach
+Use both. Generate Fast variations for ideation—test five concepts, see what lands. Once you’ve chosen a direction, re-render the hero moment in Pro for final output.
+
+This is how production workflows actually work: iterate fast, polish once.
+
+Getting Started
+On Cloud
+Both Fast and Pro are available through LTX’s cloud API. Specify your model choice when calling the API, and set duration (up to 20 seconds for Fast, up to 10 for Pro).
+
+Local Inference
+Download LTX Desktop and run either tier locally. No account needed, no per-generation costs. The open-weights model (~5M downloads on HuggingFace) gives you full control over your setup.
+
+Fine-Tuning Your Style
+LoRA fine-tuning works on both tiers. Train on your own footage or aesthetic, then generate Fast clips in your style or Pro clips for precision work.
+
+Conclusion
+Fast and Pro aren’t about better or worse. They’re about intent.
+
+Fast wins when you need volume, iteration, cost efficiency, or short-form content. Pro wins when precision and visual polish are non-negotiable. Most production work uses both, at different stages.
+
+LTX-2.3 gives you the flexibility to choose per project. Start fast, finish polished. That’s the workflow that actually scales.
+
+Key Takeaways
+LTX-2.3 was designed with native portrait support from the ground up, trained specifically on vertical composition, producing properly composed 1080x1920 vertical video for TikTok, Reels, and Shorts — not just cropped landscapes.
+Better subject framing, improved texture preservation, and smarter motion make it a purpose-built tool for short-form mobile content.
+Generate TikTok-ready clips in minutes, or run unlimited generations locally via LTX Desktop at zero per-clip cost.
+‍
+
+90 percent of TikTok and Instagram Reels viewers watch on mobile. Yet most AI video generators weren't trained on enough portrait-native data to understand how to compose a shot for a 9:16 frame.
+
+LTX-2.3 changes that. The model now includes native portrait video support at 1080x1920 resolution, trained specifically on vertical composition. The difference shows immediately: better framing, proper subject placement, visual weight distributed correctly for the vertical frame instead of stretched or awkwardly cropped landscapes.
+
+If you create short-form video for mobile platforms, this matters. A lot.
+
+Why Vertical Video Requires a Different Approach
+Horizontal video composition breaks in portrait. A landscape shot assumes the eye moves left to right. Vertical video demands different staging, different camera angles, different pacing. Text lands differently. Movement reads differently.
+
+Most AI video generators sidestepped this by outputting portrait aspect ratios without training the underlying model on portrait-specific data. The result? Static subjects, wasted headroom, compositions that felt off.
+
+LTX-2.3 trained directly on higher-resolution portrait data. The model learned how vertical space works. It understands that a subject shouldn't float in the center of a 9:16 frame. It knows how to use headroom. It frames for the platform instead of squishing horizontal logic into a vertical box.
+
+Creating Vertical Video with LTX-2.3: The Basics
+Start with a clear prompt or image reference. LTX-2.3 accepts text, image, audio, or video as input. For portrait video, specificity wins.
+
+Instead of "a person speaking," try "a woman in a cream blazer, centered in frame, speaking directly to camera, shot from shoulders up." The model responds to framing language because it was trained on composition that actually works for mobile.
+
+Generate at native 1080x1920 resolution. Don't generate landscape and crop. Native portrait output means the model was already thinking vertically, allocating pixels and attention to the vertical frame.
+
+You get up to 4K output capability (at24/25fps), or up to 50fps at 1080p and 1440p if you need it. Frame rates support up to 50 fps for smooth motion. Duration goes to 20 seconds on the Fast tier, 10 seconds on Pro.
+
+For I2V (image-to-video) workflows, expect less of the classic Ken Burns zoom-and-pan effect. The new VAE preserves more detail from the original image, and the model better understands when to move the camera and when to let a subject carry the shot.
+
+TikTok-Ready Vertical Video Workflow
+TikTok's sweet spot sits at 1080x1920, 9:16 aspect ratio. LTX-2.3 outputs exactly that.
+
+Write your prompt with TikTok's typical pacing in mind. TikTok rewards fast cuts and momentum, but a single AI video should hold one idea. Think "one shot, one scene, one story beat." If you need pacing, build it into the prompt: "A barista pulling an espresso shot, close-up, camera slowly pushes in as foam rises."
+
+Generate your clip. Download the native 1080p file. Upload directly to TikTok. No resizing, no quality loss, no aspect ratio math.
+
+The time from prompt to published clip: five minutes.
+
+Instagram Reels and YouTube Shorts Workflows
+Reels also prefer 1080x1920. YouTube Shorts accept it. Both platforms reward vertical-native content because that's how people hold their phones.
+
+For Reels, LTX-2.3's improved prompt understanding means fewer oversaturated colors and better control over tone. If you're creating a beauty or lifestyle reel, you can specify mood with more confidence. The Gemma-based text processing catches nuance better than previous versions.
+
+For Shorts, the same native resolution applies. If you're building a series, generate each at 1080x1920 and stack them in your Shorts library. Consistency in aspect ratio and composition keeps viewers watching through the series.
+
+Fine Details and Visual Quality
+The new VAE preserves more information from your input signal. This matters in portrait video because you're working in a narrower frame. Every detail reads.
+
+If you're generating from an image, the output retains more texture, more color fidelity, more nuance from your source. Skin tones stay consistent. Fabric texture reads clearly. Text overlays (if you're compositing afterward) sit on a clearer background.
+
+For video inputs, the model better understands what motion to add and where. You get fewer static outputs. The transitions feel intentional, not like the camera got stuck.
+
+Desktop Generation: Zero Marginal Cost
+LTX Desktop runs 100 percent local on consumer hardware. RTX 5090 / 32GB VRAM or better. Once you run the inference on your machine, you pay nothing per generation. No API calls, no credits, no per-minute costs.
+
+This applies to users who meet the local generation minimum, anyone underneath this threshold will have to generate through the API with associated costs.
+
+For creators pumping out volume, multiple Reels a week, a series of Shorts, TikTok content drops, this changes the economics. Batch-generate at 11 PM, let your GPU work through the night.
+
+ComfyUI nodes are available if you want to integrate LTX-2.3 into larger workflows. Chain it with upscalers, color graders, or other generative steps.
+
+When to Use Text Prompts vs. Image-to-Video
+Text prompts work best when you're starting from scratch and want specific composition. Describe the framing: "wide shot of a kitchen counter" or "close-up of hands working with clay."
+
+Image-to-video works when you have a strong visual reference or want to add motion to a static composition. Upload a photograph, and LTX-2.3 animates it while respecting your original framing.
+
+For portrait video, I2V is especially useful. You can design a thumbnail or key frame in your design tool, upload it, and let the model breathe life into it while maintaining your original composition.
+
+Quality Check Before Publishing
+Export at 1080x1920. Spot-check on your phone, not your monitor. Mobile viewing reveals composition issues a computer screen masks.
+
+Look for subject placement. Does the subject own the frame or get lost in it? LTX-2.3 handles this better than previous versions, but your eye catches what matters.
+
+Check for flicker or motion jank, especially in transitions. The improved I2V reduces static outputs, but long pans sometimes reveal the seams. A quick de-flicker pass in post catches this.
+
+The Best AI Video Generator for TikTok Right Now
+Vertical video wasn't an afterthought for LTX-2.3. It was trained directly into the model. You see that investment in every frame: proper composition, better subject placement, visual weight that respects the vertical frame.
+
+TikTok creators now have a tool purpose-built for the platform they're creating for. That's rare.
+
+Start with a simple prompt. Generate a 9:16 clip. Upload it straight to TikTok. You'll notice the difference immediately.
+
+
+Key Takeaways
+LTX-2.5 is the current LTX model. This guide covers LTX-2.3, the previous model, which is still supported. For LTX-2.5, see the LTX-2.5 prompt guide.
+LTX-2.3 responds best to long, detailed prompts written as one present-tense paragraph covering subject, action, environment, lighting, camera movement and audio; 8–10 second clips need prompts detailed enough to fill the duration.
+Break LTX-2.3 dialogue into short quoted phrases with acting directions between them, show emotion through physical cues, and avoid readable text, chaotic physics and conflicting lighting.
+LTX-2.3 responds best to long, detailed prompts written as a single flowing paragraph that covers the subject, action, environment, lighting, camera movement and audio. Direct performances through physical cues rather than emotion labels, break dialogue into short phrases with acting directions between them, and match prompt length to clip length. Think of the prompt as a shot description for a cinematographer.
+
+LTX-2.5 is the current LTX model. This guide covers LTX-2.3, the previous model, which is still supported. For prompting LTX-2.5, including multi-shot prompts and the prompt enhancer, see the LTX-2.5 prompt guide.
+
+What are the core principles of prompting LTX-2.3?
+The core principles of prompting LTX-2.3 are to be specific, describe the full scene, use cinematic language and describe the audio. LTX models respond best to detailed, descriptive prompts that paint a complete picture of the scene you're generating.
+
+Be specific and descriptive
+Instead of "a person walking," try "a young woman in a red coat walking briskly through a rain-soaked Tokyo street at night, neon reflections on wet pavement, handheld camera following from behind."
+
+Describe the full scene
+Include the subject, their action, the environment, the lighting and the camera behavior. The more complete your description, the closer the output matches your intent.
+
+Use cinematic language
+Terms like "macro lens," "tracking shot," "shallow depth of field," "golden hour" and "low angle" are understood by the model and directly influence the output.
+
+Describe audio when relevant
+For endpoints that generate synchronized audio, include audio descriptions in your prompt: "the sound of rain on pavement," "soft ambient music," "a crowd cheering in the distance."
+
+LTX-2.3 sample video
+What changed in LTX-2.3 prompting?
+LTX-2.3 has a redesigned text connector architecture that makes it significantly more responsive to prompt details than earlier LTX models. In practice, that means four things.
+
+More faithful prompt adherence
+Specific descriptions of facial expressions, timing, pauses and emotional beats translate more reliably into the output. You can direct acting at a granular level, "he pauses, looks to the side, then continues speaking with a cracking voice," and expect the model to follow.
+
+Prompt length matters
+Longer, more descriptive prompts consistently outperform short ones on LTX-2.3. If you're generating longer videos (8–10 seconds), make sure your prompt is detailed enough to fill the duration. A short prompt for a long video often results in the model rushing through the described action.
+
+Break dialogue into segments
+When prompting for speaking characters, break long sentences into shorter phrases with acting directions between them. For example:
+
+A middle-aged man with greying hair speaks in a sad, slow-paced voice, "I remember after you kids came along..." He pauses and looks to the side, then continues, "your mom..." His eyes widen momentarily. He finishes with a cracking voice, "said something to me I never quite understood." The camera slowly zooms into his face. The audio is crisp with faint room tone.
+
+This gives the model explicit direction on pacing, emotion and physical acting for each beat.
+
+Audio descriptions have more impact
+With improved audio quality in LTX-2.3, it's worth spending more attention on audio prompts. Describe the acoustic environment, the character's voice qualities and any ambient sounds you want.
+
+
+What should an LTX-2.3 prompt include?
+An LTX-2.3 prompt should include six elements: the shot, the scene, the action, the characters, the camera movement and the audio.
+
+Establish the shot. Use cinematography terms that match your intended genre. Include shot scale or category-specific characteristics to refine the visual style.
+Set the scene. Describe lighting conditions, color palette, surface textures and atmosphere to establish mood and tone.
+Describe the action. Write the core action as a natural sequence, flowing clearly from beginning to end.
+Define the character(s). Include age, hairstyle, clothing and distinguishing features. Express emotion through physical cues, not abstract labels.
+Identify camera movement(s). Specify how and when the camera moves. Describing how subjects appear after the movement helps the model complete the motion accurately.
+Describe the audio. Clearly describe ambient sound, music, speech or singing. Place spoken dialogue in quotation marks, and specify language and accent if needed.
+How should you format an LTX-2.3 prompt?
+Format an LTX-2.3 prompt as a single flowing paragraph in the present tense.
+
+Write your prompt as a single flowing paragraph
+Use present tense verbs for action and movement
+Match the level of detail to the shot scale; close-ups need more detail than wide shots
+Describe camera movement relative to the subject
+How do you prompt LTX-2.3 for text-, image- and audio-to-video?
+LTX-2.3 prompts change by input type: text-to-video needs the full scene, image-to-video needs only the motion, and audio-to-video needs the visual interpretation of the sound.
+
+Text-to-video
+Start with a strong visual description. Include subject, action, environment, lighting, camera movement and audio. The model generates everything from scratch, so detail is your primary lever.
+
+
+Image-to-video
+Focus your prompt on the motion and action you want; the visual starting point is already defined by your input image. Describe what happens next: how the subject moves, how the camera follows, what sounds emerge. Avoid describing the static elements already visible in the image. Instead, describe the transition from stillness to motion.
+
+Audio-to-video
+Your audio input anchors the temporal structure. Use the prompt to describe the visual interpretation of that audio: what scenes, subjects and camera work should accompany the soundtrack.
+
+What does LTX-2.3 do well?
+LTX-2.3 does well with cinematic compositions, emotive single-subject moments, atmosphere, clear camera language, stylized looks, lighting control and voice.
+
+Strength	Description
+Cinematic compositions	Wide, medium, and close up shots with thoughtful lighting, shallow depth of field, and natural motion
+Emotive human moments	Strong single subject emotional expressions, subtle gestures, and facial nuance
+Atmosphere and setting	Fog, mist, golden hour light, rain, reflections, ambient textures
+Clear camera language	Explicit instructions like "slow dolly in" or "handheld tracking"
+Stylized aesthetics	Painterly, noir, analog film, fashion editorial, pixelated animation
+Lighting and mood control	Backlighting, color palettes, rim light, flickering lamps
+Voice capabilities	Characters can talk and sing, with support for multiple languages
+What should you avoid when prompting LTX-2.3?
+Avoid emotion labels, readable text and logos, chaotic physics, overloaded scenes, conflicting lighting and overcomplicated prompts when prompting LTX-2.3.
+
+Avoid	Why It Doesn't Work
+Internal emotional states	Use visual cues instead of labels like "sad" or "confused"
+Text and logos	Readable text is not currently reliable
+Complex physics	Chaotic motion can introduce artifacts (dancing is OK)
+Overloaded scenes	Too many characters or actions reduce clarity
+Conflicting lighting	Mixed light logic confuses scene interpretation
+Overcomplicated prompts	Start simple and layer complexity gradually
+What are common LTX-2.3 prompting mistakes?
+The most common LTX-2.3 prompting mistakes are vague prompts, numeric over-constraint, prompts too short for the clip length and contradictory directions.
+
+Too vague: "A nice video of nature" gives the model too many options, so it picks arbitrarily. Be specific about what's in the frame.
+Over-constrained: "Exactly 3 birds flying left to right at 45 degrees while the camera pans right at 2 degrees per second." The model works best with natural language descriptions, not numerical specifications.
+Mismatched duration: a 10-word prompt for a 10-second video doesn't give the model enough direction to fill the duration. Long videos need long prompts.
+Conflicting directions: "A still, peaceful lake with dramatic waves crashing." Contradictions confuse the model. Be internally consistent.
+LTX-2.3 sample prompts
+These two LTX-2.3 sample prompts show a screenplay-style dialogue scene and a comedic single-location scene.
+
+Example 1: live news broadcast
+
+EXT. SMALL TOWN STREET – MORNING – LIVE NEWS BROADCAST
+The shot opens on a news reporter standing in front of a row of cordoned-off cars, yellow caution tape fluttering behind him. The light is warm, early sun reflecting off the camera lens. The faint hum of chatter and distant drilling fills the air. The reporter, composed but visibly excited, looks directly into the camera, microphone in hand. Reporter (live): "Thank you, Sylvia. And yes — this is a sentence I never thought I'd say on live television — but this morning, here in the quiet town of New Castle, Vermont… black gold has been found!" He gestures slightly toward the field behind him. Reporter (grinning): "If my cameraman can pan over, you'll see what all the excitement's about." The camera pans right, slowly revealing a construction site surrounded by workers in hard hats. A beat of silence — then, with a sudden roar, a geyser of oil erupts from the ground, blasting upward in a violent plume. Workers cheer and scramble, the black stream glistening in the morning light. The camera shakes slightly, trying to stay focused through the chaos. Reporter (off-screen, shouting over the noise): "There it is, folks — the moment New Castle will never forget!" The camera catches the sunlight gleaming off the oil mist before pulling back, revealing the entire scene — the small-town skyline silhouetted against the wild fountain of oil.
+Example 2: frog yoga class
+
+The camera opens in a calm, sunlit frog yoga studio. Warm morning light washes over the wooden floor as incense smoke drifts lazily in the air. The senior frog instructor sits cross-legged at the center, eyes closed, voice deep and calm. "We are one with the pond." All the frogs answer softly: "Ommm..." "We are one with the mud." "Ommm..." He smiles faintly. "We are one with the flies." A pause. The camera pans to the side towards one frog who twitches, eyes darting. Suddenly its tongue snaps out, catching a fly mid-air and pulling it into its mouth. The master exhales slowly, still serene. "But we do not chase the flies..." Beat. "not during class." The guilty frog lowers its head in shame, folding its hands back into a meditative pose. The other frogs resume their chant: "Ommm..." Camera holds for a moment on the embarrassed frog, eyes closed too tightly, pretending nothing happened.
+Which terms help shape LTX-2.3 results?
+Genre, visual, sound and technical terms help shape LTX-2.3 results.
+
+Categories
+Animation: Stop-motion, 2D / 3D animation, Claymation, Hand-drawn
+Stylized: Comic book, Cyberpunk, 8-bit pixel, Surreal, Minimalist, Painterly, Illustrated
+Cinematic: Period drama, Film noir, Fantasy, Epic space opera, Thriller, Modern romance, Experimental film, Arthouse, Documentary
+Visual details
+Lighting: Flickering candles, Neon glow, Natural sunlight, Dramatic shadows
+Textures: Rough stone, Smooth metal, Worn fabric, Glossy surfaces
+Color Palette: Vibrant, Muted, Monochromatic, High contrast
+Atmosphere: Fog, Rain, Dust, Smoke, Particles
+LTX-2.3 sample video with stylized visual details
+Sound and voice
+Ambient Settings: Coffeeshop noise, Wind and rain, Forest ambience with birds
+Dialogue Style: Energetic announcer, Resonant voice with gravitas, Distorted radio-style, Robotic monotone, Childlike curiosity
+Volume: Whisper, Mutter, Shout, Scream
+Technical style markers
+Camera Language: Follows, Tracks, Pans across, Circles around, Tilts upward, Pushes in / pulls back, Overhead view, Handheld movement, Over-the-shoulder, Wide establishing shot, Static frame
+Film Characteristics: Film grain, Lens flares, Pixelated edges, Jittery stop-motion
+Scale Indicators: Expansive, Epic, Intimate, Claustrophobic
+Pacing and Temporal Effects: Slow motion, Time-lapse, Rapid cuts, Lingering shot, Continuous shot, Freeze-frame, Fade-in / fade-out, Seamless transition, Sudden stop
+Visual Effects: Particle systems, Motion blur, Depth of field
+Summary
+LTX-2.3 rewards long, specific prompts written as one present-tense paragraph that covers shot, scene, action, characters, camera movement and audio. Show emotion through physical cues, split dialogue into short phrases with acting directions, match prompt length to clip length, and avoid readable text, chaotic physics and contradictory directions. LTX-2.3 is the previous LTX model and is still supported; for the current model, LTX-2.5, see the LTX-2.5 prompt guide.
+What’s shipping in this release
+
+‍1. Better fine details: rebuilt latent space and updated VAE
+We rebuilt our VAE architecture, trained on higher quality data with an improved recipe. The result is a new latent space allowing sharper output with better preservation of textures and edges.
+
+
+Previous checkpoints had great motion and structure, but some fine textures, like hair and edge detail, were softer than we would have liked them, especially at lower resolutions. The new architecture generates sharper details across all resolutions. If you’ve been upscaling or sharpening in post to compensate, you should need less of that now.
+
+2. Better prompt understanding: larger and more capable text connector
+We increased the capacity of the text connector and improved its architecture that bridges prompt encoding and the generation model. The result is a more accurate interpretation of complex prompts, with less drift from what you actually asked for, especially prompts with multiple subjects, spatial relationships, or specific stylistic instructions.
+
+If you’ve been simplifying prompts to get consistent results, try being more specific. The model handles it now.
+
+3. Improved image-to-video: less freezing, more motion
+‍This was one of the most reported issues. I2V outputs often froze or produced a slow pan instead of real motion. We reworked training to reduce the “Ken Burns” effect, eliminate static videos, reduce unexpected cuts, and improve visual consistency from the input frame.
+
+
+If you’re using i2v in production pipelines, this should reduce the number of generations you throw away.
+
+4. Cleaner audio
+‍We filtered the training set for silence, noise, and artifacts, and shipped a new vocoder. Audio is more reliable now - fewer random sounds, fewer unexpected drops, tighter alignment. Applies to both text-to-video and audio-to-video.
+
+5. Portrait video support: native vertical up to 1080x1920
+Native portrait video, up to 1080×1920. Trained on vertical data, not cropped from landscape. First time in LTX.
+
+
+Vertical video is the default format for TikTok, Instagram Reels, YouTube Shorts, and most mobile-first content. Portrait mode is native in 2.3: set the resolution and generate.
+
+ComfyUI workflows: ready to go
+We're shipping simple, stable reference workflows as a starting point. These are designed to work out of the box so you can start testing immediately. The new 2.3 checkpoints are available now through the API and LTX Studio.
+
+What we built on LTX - and why it matters that we did
+The engine is only as credible as what runs on top of it.
+So we set out to show what it enables.
+
+LTX Desktop is a professional video editor built entirely on the LTX-2.3 engine - the same weights we’re releasing today. No proprietary layer. No separate stack. We use it internally. Now it’s public.
+
+Run it fully local on your own machine - no internet required after setup, no cost per generation, full access to the model weights. Or use the API as the backend if you prefer not to manage local infrastructure.
+
+For companies over $10M in annual revenue, there's a commercial license.
+LTX Desktop is free for everyone else. Open source. 
+
+What the community built on LTX-2
+Since the January release, nearly five million people downloaded LTX-2. A large part of what happened next wasn't us - it was the community.
+
+EasyCache hit 2.3x inference speedup. Quantizations appeared for hardware we never tested. LoRAs for styles, motions, and use cases we hadn't considered. The community also built and shared a range of ComfyUI nodes that extended what the model could do in ways we hadn't planned for.
+
+For everyone in the community who used it, built on it, or told us what wasn't working — that's what moves this forward. And to the Banodoco community, who keep finding ways to push this further than we expected
+
+Everything that ships today
+‍
+LTX-2.3 base checkpoint - live now on Hugging Face
+LTX-2.3 distilled checkpoint and LoRA - live now on Hugging Face
+LTX-2.3 latent upscalers - live now on Hugging Face
+LTX Desktop Beta - free download, open source
+Full weights, training framework, benchmarks, LoRAs, and the complete multimodal pipeline: text-to-video, image-to-video, video-to-video, audio-conditioned generation, depth conditioning
+Try it, break it, tell us what's next. If you build something with it - or hit sharp edges - let us know in Discord. That's how this gets better.
+Earlier this year, we introduced LTX-2, a multimodal AI model capable of generating synchronized audio and video with high fidelity and long sequence consistency, and committed to releasing it as open source. Today, we’re following through on that commitment: the complete LTX-2 model, including the full model weights, a distilled version, several LoRAs, and more, is now publicly available.
+
+High-fidelity multimodal models rarely ship as open weights, and when they do, they’re often difficult to run, hard to extend, or not suitable for real creative or production workflows. LTX-2 breaks that pattern. It delivers production-grade audio–video generation, strong creative control, and real-world efficiency — running on modern consumer GPUs and integrating directly into the tools creators rely on today.
+
+We believe strongly that the future of creative AI should be open, collaborative, and hands-on. This release gives developers, researchers, and studios everything they need to run, experiment with, fine-tune, and build on top of the same creative engine that powers our own products.
+
+
+What Exactly Are We Releasing?
+This release makes a full LTX-2 development stack publicly available:
+
+Model Weights: Both the main model and a distilled version, enabling local inference, fine-tuning, and production use across a range of hardware.
+
+LoRA Adapters: A set of LoRAs that demonstrate how LTX-2 can be adapted to specific styles or tasks, and serve as templates for building your own.
+
+Trainer: A modular training framework that includes multimodal data pipelines, reference configurations, multi-GPU support, and evaluation tools, making it straightforward to fine-tune or extend the model for real creative workflows.
+
+LTX-2 has also been optimized using NVIDIA’s AI and GPU acceleration tooling to run efficiently across the entire RTX ecosystem - from consumer RTX 5090 GPUs to enterprise-grade DGX-9 systems. 
+
+
+What LTX-2 Can Do
+LTX-2 is the engine behind our creative ecosystem, built to deliver the fidelity, control, and efficiency real workflows demand. The model supports:
+
+High-Fidelity Generation: Up to 20 seconds of synchronized audio and video, rendered at native 4K resolution and up to 50 fps. This is a first for open-weight audio-video generation.
+
+‍Accurate AV Sync: Expressive lip sync, coherent dialogue, and detailed ambient audio generated in a single pass.
+
+‍Motion Realism: Dynamic scenes with stable motion, consistent identity, and frame-to-frame coherence.
+
+‍Fine-Grained Control: Multi-keyframe conditioning, LoRA-based customization, 3D camera logic, and multimodal inputs (text, image, video, audio, depth) for precise creative direction.
+
+‍Radical Efficiency: A hyper-efficient latent space and step-distilled architecture that achieve comparable results with significantly less compute. LTX-2 runs efficiently on high-end consumer GPUs, making high-fidelity multimodal generation accessible without specialized hardware.
+
+This combination of fidelity and efficiency is essential for real creative work. Fast feedback enables iteration; iteration enables discovery. LTX-2 is designed for that loop.
+
+Why We’re Committed to Open Source
+Across the industry, the trend is clear: models are getting larger, access is narrowing, and more of the creative stack is being locked behind paywalled APIs. We believe in the opposite approachL openness, transparency, and local control. This will create the breakthroughs that matter most.
+
+High-quality open models are rare, and open models capable of production-grade results are rarer still. With LTX-2, we’re choosing to make a frontier-level system fully inspectable and adaptable, because we believe the next leap in creative intelligence will come from broad participation, not closed walls.
+
+Here’s why this matters:
+Supporting Research: Open weights let researchers explore new architectures, training strategies, and multimodal approaches. LTX-2 can serve as a solid starting point for entirely new lines of work.
+
+Unlocking New Use Cases and Extensions: Developers can fine-tune LTX-2 for their own domains, build LoRAs, create distillations, and design creative workflows that address real-world needs.
+
+‍Strengthening a Global Community: When people start creating adapters, tools, demos, integrations, and research using LTX-2, the model gets more useful for everyone. Open ecosystems get stronger and spark more innovation over time.
+
+Our goal is to contribute a strong foundation that the community can meaningfully build upon. In the long arc of our vision, LTX-2 is the open model stage of a system that will learn from real creative workflows and evolve into an AI-driven rendering engine, and eventually, a form of creative intelligence.
+
+
+How to Get Started
+Download the Model: Access the weights, code, and benchmarks on GitHub and Hugging Face. https://github.com/Lightricks/LTX-2 and https://huggingface.co/Lightricks/LTX-2
+
+Try the Tools: Use LTX-2 through ComfyUI or your own custom inference setup. https://github.com/Lightricks/ComfyUI-LTXVideo
+
+Join the Community: Connect with other developers, share feedback, and collaborate on extensions. https://discord.gg/ltxplatform
+
+‍
+The Future Is Creative. And Open.
+By releasing LTX-2 openly, we’re making it a shared foundation for multimodal creativity. We expect the most exciting progress to come from how people fine-tune it, adapt it, distill it, and build it into new creative workflows. Whether through custom LoRAs, new workflows, or entirely novel applications, the community will take LTX-2 in directions we haven’t imagined - and that evolution is exactly why we wanted to open it in the first place.
+
+We’re excited to see where you take it next!
+Key Takeaways
+LTX-2 is a legacy model. LTX-2.5 is the current LTX model and LTX-2.3 is the previous, still-supported model. For LTX-2.5, see the LTX-2.5 prompt guide.
+Write an LTX-2 prompt as one flowing paragraph of 4 to 8 present-tense sentences covering shot, scene, action, characters, camera movement and audio.
+Put LTX-2 dialogue in quotation marks, name the language or accent if needed, show emotion through posture and facial expression rather than labels like "sad", and avoid readable text and chaotic motion.
+A good LTX-2 prompt is one flowing paragraph of 4 to 8 present-tense sentences that covers the shot, scene, action, characters, camera movement and audio, with dialogue in quotation marks and emotion shown through posture and facial expression. LTX-2 generates synchronized audio and video, so describing sound and speech matters as much as describing the image.
+
+LTX-2 is a legacy model. The current LTX model is LTX-2.5, and LTX-2.3 is the previous, still-supported model. For prompting LTX-2.5, including multi-shot prompts and the prompt enhancer, see the LTX-2.5 prompt guide. The guidance below is kept for teams still running LTX-2.
+
+
+PROMPT:
+‍
+An action packed, cinematic shot of a monster truck driving fast towards the camera, the truck passes the cameras it pans left to follow the trucks reckless drive. dust and motion blur is around the truck, hand held feel to the camera as it tries to track its ride into the distance. the truck then drifts and turns around, then drives back towards the camera until seen in extreme close up.
+
+PROMPT:
+
+A warm sunny backyard. The camera starts in a tight cinematic close-up of a woman and a man in their 30s, facing each other with serious expressions. The woman, emotional and dramatic, says softly, “That’s it... Dad’s lost it. And we’ve lost Dad.”
+The man exhales, slightly annoyed: “Stop being so dramatic, Jess.”
+A beat. He glances aside, then mutters defensively, “He’s just having fun.”
+The camera slowly pans right, revealing the grandfather in the garden wearing enormous butterfly wings, waving his arms in the air like he’s trying to take off.
+He shouts, “Wheeeew!” as he flaps his wings with full commitment.
+The woman covers her face, on the verge of tears. The tone is deadpan, absurd, and quietly tragic.
+What should an LTX-2 prompt include?
+An LTX-2 prompt should include six key aspects: the shot, the scene, the action, the characters, the camera movement and the audio.
+
+Establish the shot. Use cinematography terms that match your preferred film genre. Include aspects like scale or specific category characteristics to further refine the style you’re looking for.
+Set the scene. Describe lighting conditions, color palette, surface textures, and atmosphere to shape the mood.
+Describe the action. Write the core action as a natural sequence, flowing from beginning to end.
+Define your character(s). Include age, hairstyle, clothing, and distinguishing details. Express emotions through physical cues.
+Identify camera movement(s). Specify when the view should shift and how. Including how subjects or objects appear after the camera motion gives the model a better idea of how to finish the motion.
+Describe the audio. Use clear descriptions for ambient sounds, music, audio, and speech. For dialogue, place the text between quotation marks and (if required) mention the language and accent you would like the character to have.
+
+PROMPT:
+
+INT. OVEN – DAY. Static camera from inside the oven, looking outward through the slightly fogged glass door. Warm golden light glows around freshly baked cookies. The baker’s face fills the frame, eyes wide with focus, his breath fogging the glass as he leans in. Subtle reflections move across the glass as steam rises.
+Baker (whispering dramatically): “Today… I achieve perfection.”
+He leans even closer, nose nearly touching the glass.
+“Golden edges. Soft center. The gods themselves will smell these cookies and weep.”
+Baker: “Wait—”
+(beat)
+“Did I… forget the chocolate chips?”
+Cut to side view — coworker pops into frame, chewing casually.
+Coworker (mouth full): “Nope. You forgot the sugar.”
+Quick zoom back to the baker’s horrified face, pressed against the oven door, as cookies deflate behind the glass. Steam drifts upward in slow motion.
+pixar style acting and timing
+How should you write an LTX-2 prompt for best results?
+For the best LTX-2 results, write a single flowing paragraph of 4 to 8 descriptive sentences in the present tense, and iterate.
+
+Keep your prompt in a single flowing paragraph to give the model a cohesive scene to work with.
+Use present tense verbs to describe movement and action.
+Match your detail to the shot scale. Close-ups need more precise detail than wide shots.
+When describing camera movement, focus on the camera’s relationship to the subject.
+Expect to write 4 to 8 descriptive sentences to cover all the key aspects of the prompt.
+Don’t be afraid to iterate! LTX-2 is designed for fast experimentation, so refining your prompt is part of the workflow.
+
+PROMPT:
+
+NT. DAYTIME TALK SHOW SET – AFTERNOON
+Soft studio lighting glows across a warm-toned set. The audience murmurs faintly as the camera pans to reveal three guests seated on a couch — a middle-aged couple and the show’s host sitting across from them.
+The host leans forward, voice steady but probing:
+Host: “When did you first notice that your daughter, Missy, started to spiral?”
+The woman’s face crumples; she takes a shaky breath and begins to cry. Her husband places a comforting hand on her shoulder, looking down before turning back toward the host.
+Father (quietly, with guilt): “We… we don’t know what we did wrong.”
+The studio falls silent for a moment. The camera cuts to the host, who looks gravely into the lens.
+Host (to camera): “Let’s take a look at a short piece our team prepared — chronicling Missy’s downward path.”
+The lights dim slightly as the camera pushes in on the mother’s tear-streaked face. The studio monitors flicker to life, beginning to play the segment as the audience holds its breath.
+Which style terms work with LTX-2?
+LTX-2 responds to named animation, stylized and cinematic genres. This is not an exhaustive list; use it as examples of how to craft the result you’re looking for.
+
+Categories
+Animation: stop-motion, 2D/3D animation, claymation, hand-drawn
+
+
+PROMPT:
+
+Pinocchio is sitting in an interrogation room, looking nervous, and slightly sweating. He's saying very quietly to himself "I didn't do it... I didn't do it... I'm not a murderer". Pinocchio's nose is quickly getting longer and longer. The camera is zooming in on the double sided mirror in the back of the room, The mirror is turning black as the camera approaches it, and exposes a blurry silhouette of two FBI detectives who stand in the dark lit room on the other side. One of them is saying "I'm telling you, I have a feeling something is off with this kiddo
+Stylized: comic book, cyberpunk, 8-bit pixel, surreal, minimalist, painterly, illustrated
+
+
+PROMPT:
+‍
+The young african american woman wearing a futuristic transparent visor and a bodysuit with a tube attached to her neck. she is soldering a robotic arm. she stops and looks to her right as she hears a suspicious strong hit sound from a distance. she gets up slowly from her chair and says with an angry african american accent: "Rick I told you to close that goddamn door after you!". then, a futuristic blue alien explorer with dreadlocks wearing a rugged outfit walks into the scene excitedly holding a futuristic device and says with a low robotic voice: "Fuck the door look what I found!". the alien hands the woman the device, she looks down at it excitedly as the camera zooms in on her intrigued illuminated face. she then says: "is this what I think it is?" she smiles excitedly. sci-fi style cinematic scene
+Cinematic: period drama, film noir, fantasy, epic space opera, thriller, modern romance, experimental film, arthouse, documentary
+
+
+PROMPT:
+
+Cinematic action packed shot. the man says silently: "We need to run." the camera zooms in on his mouth then immediately screams: "NOW!". the camera zooms back out, he turns around, and starts running away, the camera tracks his run in hand held style. the camera cranes up and show him run into the distance down the street at a busy New York night.
+Visual details
+Lighting conditions: flickering candles, neon glow, natural sunlight, dramatic shadows
+Textures: rough stone, smooth metal, worn fabric, glossy surfaces
+Color palette: vibrant, muted, monochromatic, high contrast
+Atmospheric elements: fog, rain, dust, particles, smoke
+
+PROMPT:
+
+The camera opens in a calm, sunlit frog yoga studio. Warm morning light washes over the wooden floor as incense smoke drifts lazily in the air. The senior frog instructor sits cross-legged at the center, eyes closed, voice deep and calm. “We are one with the pond.” All the frogs answer softly: “Ommm...” “We are one with the mud.” “Ommm...” He smiles faintly. “We are one with the flies.” A quiet pause.
+The camera slowly pans to the side — one frog twitches, eyes darting. Suddenly — *thwip!* — its tongue snaps out, catching a fly mid-air and pulling it into its mouth. The master exhales slowly, still serene.
+“But we do not chase the flies…”
+Beat. “…not during class.” The guilty frog freezes, then lowers its head in visible shame, folding its hands back into the meditative pose. The other frogs resume their chant: “Ommm...” Camera holds for a moment on the embarrassed frog, eyes closed too tightly, pretending nothing happened.
+Sound and voice
+Setting: Ambient coffeeshop noises, dripping rain and wind blowing, forest ambience with birds singing
+Dialogue style: Energetic announcer, resonant voice with gravitas, distorted radio-style, robotic monotone, childlike curiosity
+Volume: quiet whisper, mutters, shouts, screams
+
+PROMPT:
+
+A warm, intimate cinematic performance inside a cozy, wood-paneled bar, lit with soft amber practical lights and shallow depth of field that creates glowing bokeh in the background. The shot opens in a medium close-up on a young female singer in her 20s with short brown hair and bangs, singing into a microphone while strumming an acoustic guitar, her eyes closed and posture relaxed. The camera slowly arcs left around her, keeping her face and mic in sharp focus as two male band members playing guitars remain softly blurred behind her. Warm light wraps around her face and hair as framed photos and wooden walls drift past in the background. Ambient live music fills the space, led by her clear vocals over gentle acoustic strumming.
+Technical style markers
+Camera language: follows, tracks, pans across, circles around, tilts upward, pushes in, pulls back, overhead view, handheld movement, over-the-shoulder, wide establishing shot, static frame
+Film characteristics: jittery stop-motion, pixelated edges, lens flares, film grain
+Scale indicators: expansive, epic, intimate, claustrophobic
+Pacing and temporal effects: slow motion, time-lapse, rapid cuts, lingering shot, continuous shot, freeze-frame, fade-in, fade-out, seamless transition, dynamic movement, sudden stop
+Specific visual effects (if relevant): particle systems, motion blur, depth of field
+
+PROMPT:
+
+An animated cinematic shot. a robot, walks slowly, the camera dollys back and keep the robots slow walk in a medium shot. the robot start running slowly and heavily. it then stops, and the camera keeps dollying back, until a blue similiar robot appears in an over the shoulder shot.
+What works well with LTX-2?
+LTX-2 works well with cinematic compositions, emotive single-subject moments, atmospheric settings, clear camera language, named visual styles, specific lighting and voice.
+
+Cinematic compositions: wide, medium, and close-up shots with thoughtful lighting, shallow depth of field, and natural motion.
+Emotive human moments: LTX-2 excels at single-subject emotional expressions, subtle gestures, and facial nuance.
+Atmosphere & setting: weather effects like fog, mist, golden hour light, soft shadows, rain, reflections, and ambient textures all help ground the scene.
+Clean, readable camera language: clear directions like “slow dolly in,” “handheld tracking,” or “over-the-shoulder” improve consistency.
+Stylized aesthetics: painterly, noir, analog film look, fashion editorial, pixelated animation, or surreal art styles work especially well when named early in the prompt.
+Lighting and mood control: backlighting, color palettes, soft rim light, flickering lamps. These anchor tone better than generic mood words.
+Voice: characters can talk and sing in various languages.
+
+PROMPT:
+
+EXT. SMALL TOWN STREET – MORNING – LIVE NEWS BROADCAST
+The shot opens on a news reporter standing in front of a row of cordoned-off cars, yellow caution tape fluttering behind him. The light is warm, early sun reflecting off the camera lens. The faint hum of chatter and distant drilling fills the air.
+The reporter, composed but visibly excited, looks directly into the camera, microphone in hand.
+Reporter (live):
+“Thank you, Sylvia. And yes — this is a sentence I never thought I’d say on live television — but this morning, here in the quiet town of New Castle, Vermont… black gold has been found!”
+He gestures slightly toward the field behind him.
+Reporter (grinning):
+“If my cameraman can pan over, you’ll see what all the excitement’s about.”
+The camera pans right, slowly revealing a construction site surrounded by workers in hard hats. A beat of silence — then, with a sudden roar, a geyser of oil erupts from the ground, blasting upward in a violent plume.
+Workers cheer and scramble, the black stream glistening in the morning light. The camera shakes slightly, trying to stay focused through the chaos.
+Reporter (off-screen, shouting over the noise):
+“There it is, folks — the moment New Castle will never forget!”
+The camera catches the sunlight gleaming off the oil mist before pulling back, revealing the entire scene — the small-town skyline silhouetted against the wild fountain of oil.
+What should you avoid with LTX-2?
+With LTX-2, avoid emotion labels, readable text and logos, chaotic physics, crowded scenes, conflicting light sources and overcomplicated prompts.
+
+Internal states: avoid emotional labels like “sad” or “confused” without describing visual cues. Use posture, gesture, and facial expression instead.
+Side-by-side LTX-2 outputs comparing a vague emotion-label prompt with a prompt that describes physical cues of a woman in tears
+Text and logos: LTX-2 does not currently generate readable or consistent text. Avoid signage, brand names, or printed material.
+Complex physics or chaotic motion: non-linear or fast-twisting motion (e.g., jumping, juggling) can lead to artifacts or glitches. However, dancing can work well.
+Scene complexity overload: too many characters, layered actions, or excessive objects reduce clarity and model accuracy.
+Inconsistent lighting logic: avoid mixing conflicting light sources (e.g., “a warm sunset with cold fluorescent glow”) unless clearly motivated.
+Overcomplicated prompts: the more actions, characters, or instructions you add, the higher the chance some of them won’t be seen in the output. Begin with simple things and layer on additional instructions as you iterate.
+LTX-2 prompting FAQ
+Is LTX-2 still the current LTX model?
+No. LTX-2 is a legacy model. LTX-2.5, released August 11, 2026, is the current LTX model, and LTX-2.3 is the previous model, still supported. New projects should start with LTX-2.5 and the LTX-2.5 prompt guide.
+
+How long should an LTX-2 prompt be?
+An LTX-2 prompt should usually be 4 to 8 descriptive sentences in one flowing paragraph. Close-ups and dialogue scenes need more detail than wide shots.
+
+How do you write dialogue in an LTX-2 prompt?
+Write LTX-2 dialogue inside quotation marks, attach it to a described character, and name the language or accent if it matters. Add acting cues between lines, such as “A beat. He glances aside, then mutters…”, to control pacing.
+
+How do you show emotion in an LTX-2 prompt?
+Show emotion in an LTX-2 prompt through physical cues such as posture, gesture and facial expression. “Eyes brimming with tears, shoulders trembling” works better than “sad” or “heartbroken”.
+
+Can LTX-2 generate readable text or logos?
+No. LTX-2 does not reliably generate readable or consistent text, so avoid signage, brand names and printed material, and add text in post. LTX-2.5 improves short-text accuracy, but exact spelling is still not guaranteed.
+
+Do LTX-2 prompts work with LTX-2.5?
+Yes, as a starting point. The core prompt structure (shot, scene, action, characters, camera, audio in one flowing paragraph) carries over to LTX-2.5. LTX-2.5 adds native multi-shot generation and an optional prompt enhancer, covered in the LTX-2.5 prompt guide.
+
+Summary
+LTX-2 is a legacy LTX model; LTX-2.5 is current and LTX-2.3 is the previous, still-supported model. For LTX-2, write one flowing, present-tense paragraph of 4 to 8 sentences covering shot, scene, action, characters, camera movement and audio. Put dialogue in quotation marks, show emotion through physical cues, name styles early, and avoid readable text, chaotic physics, crowded scenes and conflicting lighting. For the current model, use the LTX-2.5 prompt guide.
+
+
+The January drop is progress, not a finish line. It tackles immediate workflow friction, but deeper improvements are already in motion. Below is where we’re heading with the next LTX-2 version, planned for later this quarter.
+
+*This post is about what’s coming. If you’re looking for what’s already available, the End-of-January LTX-2 drop post covers what shipped, why we built it, and how to use it.
+
+What's coming
+A new VAE for better fine-detail preservation
+Fast generation in LTX depends on compressing video into a compact token space. That tradeoff works, but aggressive compression can cost fine detail.
+
+The next LTX-2 version will introduce a new VAE that we’re training to preserve more of the original signal while keeping generation efficient. The goal is sharper textures, more stable fine structure, and less detail loss across longer sequences.
+
+Improved consistency and fidelity to conditioning inputs
+We’re working on improving how tightly the model adheres to its conditioning inputs, especially in image-to-video and retake workflows.
+
+This work focuses on stronger alignment to reference frames, more consistent outputs across runs, and fewer unexpected drifts away from the source material.
+
+Cleaner, more reliable audio
+We’re working on reducing silent outputs and improving the overall stability of audio generation.
+
+This includes lowering noise, reducing instability during generation, and making audio behavior more predictable in real workflows. The aim is to make audio something you can rely on, not something that requires repeated retries.
+
+
+Meaningfully improved image-to-video behavior
+We’re working on several image-to-video improvements driven directly by real-world usage:
+
+Reducing frozen clips
+Reducing low-motion or static outputs
+Improving handling of scene changes and transitions
+The focus is on motion that feels intentional and continuous, not technically valid but visually inert.
+
+Better prompt understanding
+We’re working on improving prompt understanding through updates to the text encoding connector and its integration with the rest of the pipeline.
+
+This work is aimed at stronger prompt interpretation and adherence.
+
+Stay tuned
+We’ll keep building LTX the same way we shipped the January drop: in the open, grounded in real usage, and guided by feedback from people running the model in production and local setups.
+
+The goal isn’t flashy demos. It’s a model that keeps delivering as you push it further, stress it harder, and build more ambitious workflows on top. That’s the direction we’re heading this quarter.
