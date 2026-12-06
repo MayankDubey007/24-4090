@@ -1,0 +1,20 @@
+alternative
+
+setInterval(() => {
+    document.querySelector("body").click();
+}, 60000);
+
+
+--------------------------------------------------------
+
+let intervalId = setInterval(() => {
+    const activeCell = document.querySelector('.jp-mod-active .cm-content');
+    if (activeCell) {
+        activeCell.focus();
+        document.execCommand('insertText', false, '#'); // '#' ki jagah koi bhi character likh sakte hain
+    }
+}, 10000); // 10000 milliseconds = 10 seconds
+
+Ise Rokne Ke Liye (Stop):
+
+clearInterval(intervalId);
