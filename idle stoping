@@ -1,20 +1,21 @@
-alternative
-
-setInterval(() => {
-    document.querySelector("body").click();
-}, 60000);
-
-
---------------------------------------------------------
+const xpath = "/html/body/div[4]/div/div[3]/div[4]/div/div[2]/div[2]/div/div/div[12]/div[2]/div[2]/div[2]/div/div[2]/div[1]/div";
 
 let intervalId = setInterval(() => {
-    const activeCell = document.querySelector('.jp-mod-active .cm-content');
-    if (activeCell) {
-        activeCell.focus();
-        document.execCommand('insertText', false, '#'); // '#' ki jagah koi bhi character likh sakte hain
-    }
-}, 10000); // 10000 milliseconds = 10 seconds
+    const targetEl = document.evaluate(
+        xpath,
+        document,
+        null,
+        XPathResult.FIRST_ORDERED_NODE_TYPE,
+        null
+    ).singleNodeValue;
 
+    if (targetEl) {
+        targetEl.focus();
+        document.execCommand('insertText', false, '#');
+    } else {
+        console.warn("XPath element nahi mila.");
+    }
+}, 30000);
 Ise Rokne Ke Liye (Stop):
 
 clearInterval(intervalId);
