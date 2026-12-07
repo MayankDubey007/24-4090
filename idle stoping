@@ -19,3 +19,14 @@ let intervalId = setInterval(() => {
 Ise Rokne Ke Liye (Stop):
 
 clearInterval(intervalId);
+
+
+problem ye h ki abhi is project me one kaagle link se video genration hota h leki me chahta hoon ki ek file ho jis sse me kabhi bhi update kar saku jisme (https://f739f8e7rmnv8e74j0ed.gradio.live/) ke jesi file hongi agar koi  pahle me ek link share karu toh sari video genration sirf ek link se ho or jab tak se link se video genrate ho rahi h us time me agar me ek or link genrate karloon toh usse bhi update kar saku jisse ki  kaam doono links me well formated tarike se divide ho jate
+
+
+⚠️ Connection/SSE stream issue during 'scene_022' (CancelledError)
+   🔄 Switching to smart server-alive polling (waits while Kaggle renders)...
+   ⏳ [00:50] Server ALIVE & rendering (queue busy) — waiting...
+   ⏳ [01:41] Server ALIVE & rendering (queue busy) — waiting...
+   ⚠️ Proxy timeout [3] (1/24): ReadTimeout: The read operation timed out — Kaggle may still be rendering, waiting...
+
